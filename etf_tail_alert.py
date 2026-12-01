@@ -25,14 +25,14 @@ from collections import Counter
 
 import requests
 
-# code, secid, name, 常态中位(%), 预警线P90(%)
+# code, secid, name, 30分钟常态中位(%), 30分钟预警线P90(%), 5分钟预警线P90(%)
 ETFS = [
-    ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.5, 26.0),
-    ("159915", "0.159915", "创业板ETF易方达", 9.7, 14.4),
-    ("510310", "1.510310", "沪深300ETF易方达", 16.7, 34.1),
-    ("588000", "1.588000", "科创50ETF华夏", 11.2, 17.8),
-    ("512100", "1.512100", "中证1000ETF南方", 14.9, 22.7),
-    ("510050", "1.510050", "上证50ETF华夏", 16.0, 24.1),
+    ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.5, 26.0, 9.7),
+    ("159915", "0.159915", "创业板ETF易方达", 9.7, 14.4, 3.1),
+    ("510310", "1.510310", "沪深300ETF易方达", 16.7, 34.1, 7.0),
+    ("588000", "1.588000", "科创50ETF华夏", 11.2, 17.8, 3.1),
+    ("512100", "1.512100", "中证1000ETF南方", 14.9, 22.7, 3.3),
+    ("510050", "1.510050", "上证50ETF华夏", 16.0, 24.1, 8.1),
 ]
 
 # 同指数分组，用于判断是否多只ETF同步异动
@@ -82,14 +82,9 @@ def market_symbol(secid):
     return ("sh" if secid.startswith("1.") else "sz") + num
 
 
-def fetch_30min_tencent(secid):
-    """腾讯财经 30 分钟 K 线，作为新浪/东财之外的第三路数据源。"""
-    sym = market_symbol(secid)
-    data = request_json(TENCENT_KLINE_URL, {
-        "param": "%s,m30,,320" % sym}, retries=2)
-    block = ((data.get("data") or {}).get(sym) or {})
+def parse_tencent_bars(block, key):
     bars = []
-    for item in block.get("m30", []):
+    for item in block.get(key, []):
         if len(item) < 6:
             continue
         raw = str(item[0])  # 202612011500
@@ -101,6 +96,23 @@ def fetch_30min_tencent(secid):
             "volume": float(item[5]),
         })
     return bars
+
+
+def fetch_30min_tencent(secid):
+    """腾讯财经 30 分钟 K 线，作为新浪/东财之外的第三路数据源。"""
+    sym = market_symbol(secid)
+    data = request_json(TENCENT_KLINE_URL, {
+        "param": "%s,m30,,320" % sym}, retries=2)
+    block = ((data.get("data") or {}).get(sym) or {})
+    return parse_tencent_bars(block, "m30")
+
+
+def fetch_5min_tencent(secid):
+    sym = market_symbol(secid)
+    data = request_json(TENCENT_KLINE_URL, {
+        "param": "%s,m5,,320" % sym}, retries=2)
+    block = ((data.get("data") or {}).get(sym) or {})
+    return parse_tencent_bars(block, "m5")
 
 
 def fetch_30min_sina(secid):
@@ -141,6 +153,68 @@ def fetch_30min_eastmoney(secid):
             "volume": float(p[5]),
         })
     return bars
+
+
+def fetch_5min_sina(secid):
+    data = request_json(SINA_KLINE_URL, {
+        "symbol": market_symbol(secid), "scale": "5",
+        "ma": "no", "datalen": "300"}, retries=2)
+    bars = []
+    for item in data or []:
+        bars.append({
+            "dt": item["day"],
+            "close": float(item["close"]),
+            "volume": float(item["volume"]),
+        })
+    return bars
+
+
+def fetch_5min_eastmoney(secid):
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "klt": "5",
+        "fqt": "0",
+        "beg": "0",
+        "end": "20500101",
+        "lmt": "300",
+    }
+    resp = request_json(KLINE_URL, params)
+    data = resp.get("data") or {}
+    bars = []
+    for line in data.get("klines", []):
+        p = line.split(",")
+        if len(p) < 7:
+            continue
+        bars.append({
+            "dt": p[0],
+            "close": float(p[2]),
+            "volume": float(p[5]),
+        })
+    return bars
+
+
+def fetch_5min(secid):
+    """5分钟K线：新浪 → 腾讯 → 东方财富。"""
+    providers = {
+        "sina": fetch_5min_sina,
+        "tencent": fetch_5min_tencent,
+        "eastmoney": fetch_5min_eastmoney,
+    }
+    forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
+    names = [forced] if forced in providers else list(providers.keys())
+    for name in names:
+        try:
+            bars = providers[name](secid)
+            print("[5min] %s %s bars=%d" % (secid, name, len(bars or [])),
+                  file=sys.stderr)
+            if bars:
+                return bars
+        except Exception as exc:
+            print("[5min] %s %s error=%s" % (secid, name, exc),
+                  file=sys.stderr)
+    return []
 
 
 def fetch_30min(secid):
@@ -224,7 +298,7 @@ def save_snapshots(today, records):
 
 
 def analyze(etf, today):
-    code, secid, name, median, p90 = etf
+    code, secid, name, median, p90, p90_5 = etf
     try:
         bars = fetch_30min(secid)
     except Exception as exc:
@@ -261,6 +335,23 @@ def analyze(etf, today):
 
     price, shares = fetch_share(secid, code)
 
+    ratio5 = None
+    try:
+        bars5 = fetch_5min(secid)
+        days5 = {}
+        for b in bars5:
+            days5.setdefault(b["dt"][:10], []).append(b)
+        today5 = sorted(days5.get(today, []), key=lambda x: x["dt"])
+        if (len(today5) >= 40 and today5[-1]["dt"][11:16] == "15:00"):
+            total5 = sum(b["volume"] for b in today5)
+            if total5 > 0:
+                ratio5 = today5[-1]["volume"] / total5 * 100
+    except Exception:
+        ratio5 = None
+
+    hit30 = ratio > p90
+    hit5 = ratio5 is not None and ratio5 > p90_5
+
     row = {
         "date": today,
         "code": code,
@@ -268,11 +359,15 @@ def analyze(etf, today):
         "ratio": ratio,
         "median": median,
         "p90": p90,
+        "ratio5": ratio5,
+        "p90_5": p90_5,
+        "hit30": hit30,
+        "hit5": hit5,
         "day_chg": day_chg,
         "tail_chg": tail_chg,
         "price": price,
         "shares": shares,
-        "triggered": ratio > p90,
+        "triggered": hit30 or hit5,
     }
     return row, "ok"
 
@@ -320,6 +415,8 @@ def infer_conclusion(row, group_count, delta):
         score += 1
     if row["ratio"] >= row["median"] * 3:
         score += 1
+    if row.get("hit5"):
+        score += 1
     if group_count >= 2:
         score += 1
     if delta is not None:
@@ -364,13 +461,24 @@ def build_line(row, prev, conclusion):
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
+    status30 = "触发" if row["hit30"] else "未触发"
+    if row.get("ratio5") is None:
+        r5_txt, status5 = "数据缺失", "无法判断"
+    else:
+        r5_txt = "%.2f%%" % row["ratio5"]
+        status5 = "触发" if row["hit5"] else "未触发"
     return (
-        "%s %s：尾盘占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%）\n"
-        "  较常态中位放量 +%.1f个百分点（%.2f倍，+%.0f%%）；当日 %s%s → %s\n"
+        "%s %s：\n"
+        "  尾盘30分钟占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%）→ %s，"
+        "较常态中位 %+.1f个百分点（%.2f倍，%+.0f%%）\n"
+        "  最后5分钟占比 %s（预警线 %.1f%%）→ %s\n"
+        "  当日 %s%s → %s\n"
         "  %s"
         % (
             row["code"], row["name"], row["ratio"], row["p90"], row["median"],
-            diff_pp, multiple, extra_pct, chg_txt, tail_txt, conclusion,
+            status30, diff_pp, multiple, extra_pct,
+            r5_txt, row["p90_5"], status5,
+            chg_txt, tail_txt, conclusion,
             share_text(row, prev),
         )
     )
@@ -385,15 +493,24 @@ def build_md_line(row, prev, conclusion):
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
+    status30 = "触发" if row["hit30"] else "未触发"
+    if row.get("ratio5") is None:
+        r5_txt, status5 = "数据缺失", "无法判断"
+    else:
+        r5_txt = "%.2f%%" % row["ratio5"]
+        status5 = "触发" if row["hit5"] else "未触发"
     return (
         "**%s %s**\n"
-        "尾盘占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%）\n"
-        "较常态中位放量 **+%.1f个百分点（%.2f倍，+%.0f%%）**\n"
+        "尾盘30分钟占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%）→ **%s**，"
+        "较常态中位 **%+.1f个百分点（%.2f倍，%+.0f%%）**\n"
+        "最后5分钟占比 **%s**（预警线 %.1f%%）→ **%s**\n"
         "当日 %s%s → **%s**\n"
         "份额确认：%s"
         % (
             row["code"], row["name"], row["ratio"], row["p90"], row["median"],
-            diff_pp, multiple, extra_pct, chg_txt, tail_txt, conclusion,
+            status30, diff_pp, multiple, extra_pct,
+            r5_txt, row["p90_5"], status5,
+            chg_txt, tail_txt, conclusion,
             share_text(row, prev),
         )
     )
