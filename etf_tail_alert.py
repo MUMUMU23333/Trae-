@@ -151,14 +151,17 @@ def fetch_30min(secid):
         "eastmoney": fetch_30min_eastmoney,
     }
     forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
-    chain = [providers[forced]] if forced in providers else list(providers.values())
-    for provider in chain:
+    names = [forced] if forced in providers else list(providers.keys())
+    for name in names:
         try:
-            bars = provider(secid)
+            bars = providers[name](secid)
+            print("[kline] %s %s bars=%d" % (secid, name, len(bars or [])),
+                  file=sys.stderr)
             if bars:
                 return bars
-        except Exception:
-            continue
+        except Exception as exc:
+            print("[kline] %s %s error=%s" % (secid, name, exc),
+                  file=sys.stderr)
     return []
 
 
