@@ -476,6 +476,27 @@ def share_text(row, prev):
             % (total_yi, prev["date"], delta, pct, amount))
 
 
+def member_trigger_text(row, md=False):
+    """组内单只 ETF 自身超 P90 的触发摘要。"""
+    chunks = []
+    for t in row.get("member_triggers") or []:
+        parts = []
+        if t["hit30"]:
+            parts.append(
+                ("30分钟 **%.1f%%**（P90 %.1f%%）" if md
+                 else "30分钟 %.1f%%（P90 %.1f%%）")
+                % (t["ratio"], t["p90"]))
+        if t["hit5"]:
+            parts.append(
+                ("<font color='red'>最后5分钟 **%.2f%%**（P90 %.1f%%）</font>"
+                 if md else "最后5分钟 %.2f%%（P90 %.1f%%）")
+                % (t["ratio5"], t["p90_5"]))
+        if parts:
+            code = "**%s**" % t["code"] if md else t["code"]
+            chunks.append("%s %s" % (code, "、".join(parts)))
+    return "；".join(chunks)
+
+
 def build_line(row, prev, conclusion):
     diff_pp = row["ratio"] - row["median"]
     multiple = row["ratio"] / row["median"]
@@ -495,6 +516,9 @@ def build_line(row, prev, conclusion):
     if row["hit5"]:
         lines.append("  最后5分钟占比 %.2f%%（预警线 %.1f%%）"
                      % (row["ratio5"], row["p90_5"]))
+    mt = member_trigger_text(row)
+    if mt:
+        lines.append("  成员触发：%s" % mt)
 
     return (
         "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
@@ -523,6 +547,9 @@ def build_md_line(row, prev, conclusion):
     if row["hit5"]:
         lines.append("<font color='red'>最后5分钟占比 **%.2f%%**（预警线 %.1f%%）</font>"
                      % (row["ratio5"], row["p90_5"]))
+    mt = member_trigger_text(row, md=True)
+    if mt:
+        lines.append("成员触发：%s" % mt)
 
     return (
         "**%s %s**\n%s\n当日 %s%s → **%s**\n份额确认：%s"
@@ -718,6 +745,20 @@ def build_group_rows(rows, prev_map):
         prev_group = ({"shares": prev_shares, "date": prev_date}
                       if prev_shares else None)
 
+        member_triggers = []
+        for m in members:
+            if not (m["hit30"] or m["hit5"]):
+                continue
+            member_triggers.append({
+                "code": m["code"],
+                "ratio": m["ratio"],
+                "p90": m["p90"],
+                "ratio5": m["ratio5"],
+                "p90_5": m["p90_5"],
+                "hit30": m["hit30"],
+                "hit5": m["hit5"],
+            })
+
         row = {
             "code": g["name"],
             "name": "（%s）" % "/".join(g["codes"]),
@@ -737,9 +778,11 @@ def build_group_rows(rows, prev_map):
             "tail_chg": wavg("tail_chg", "vol_tail30"),
             "price": price,
             "shares": shares_sum,
-            "member_hits": sum(1 for r in members if r["triggered"]),
+            "member_hits": len(member_triggers),
+            "member_triggers": member_triggers,
         }
-        row["triggered"] = row["hit30"] or row["hit5"]
+        row["triggered"] = (row["hit30"] or row["hit5"]
+                            or bool(member_triggers))
         row["prev"] = prev_group
         out.append(row)
     return out
