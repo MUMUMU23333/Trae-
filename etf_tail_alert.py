@@ -45,6 +45,7 @@ GROUPS = {
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+TENCENT_KLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q=%s"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(BASE_DIR, "etf_tail_alert_log.csv")
@@ -81,24 +82,42 @@ def market_symbol(secid):
     return ("sh" if secid.startswith("1.") else "sz") + num
 
 
-def fetch_30min(secid):
-    """优先用新浪30分钟K线，失败时回退东方财富。"""
-    try:
-        data = request_json(SINA_KLINE_URL, {
-            "symbol": market_symbol(secid), "scale": "30",
-            "ma": "no", "datalen": "200"}, retries=2)
-        bars = []
-        for item in data or []:
-            bars.append({
-                "dt": item["day"],
-                "close": float(item["close"]),
-                "volume": float(item["volume"]),
-            })
-        if bars:
-            return bars
-    except Exception:
-        pass
+def fetch_30min_tencent(secid):
+    """腾讯财经 30 分钟 K 线，作为新浪/东财之外的第三路数据源。"""
+    sym = market_symbol(secid)
+    data = request_json(TENCENT_KLINE_URL, {
+        "param": "%s,m30,,320" % sym}, retries=2)
+    block = ((data.get("data") or {}).get(sym) or {})
+    bars = []
+    for item in block.get("m30", []):
+        if len(item) < 6:
+            continue
+        raw = str(item[0])  # 202612011500
+        dt = "%s-%s-%s %s:%s" % (raw[0:4], raw[4:6], raw[6:8],
+                                 raw[8:10], raw[10:12])
+        bars.append({
+            "dt": dt,
+            "close": float(item[2]),
+            "volume": float(item[5]),
+        })
+    return bars
 
+
+def fetch_30min_sina(secid):
+    data = request_json(SINA_KLINE_URL, {
+        "symbol": market_symbol(secid), "scale": "30",
+        "ma": "no", "datalen": "200"}, retries=2)
+    bars = []
+    for item in data or []:
+        bars.append({
+            "dt": item["day"],
+            "close": float(item["close"]),
+            "volume": float(item["volume"]),
+        })
+    return bars
+
+
+def fetch_30min_eastmoney(secid):
     params = {
         "secid": secid,
         "fields1": "f1,f2,f3",
@@ -122,6 +141,25 @@ def fetch_30min(secid):
             "volume": float(p[5]),
         })
     return bars
+
+
+def fetch_30min(secid):
+    """数据源顺序：新浪 → 腾讯 → 东方财富；可用 ETF_KLINE_SOURCE 强制指定。"""
+    providers = {
+        "sina": fetch_30min_sina,
+        "tencent": fetch_30min_tencent,
+        "eastmoney": fetch_30min_eastmoney,
+    }
+    forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
+    chain = [providers[forced]] if forced in providers else list(providers.values())
+    for provider in chain:
+        try:
+            bars = provider(secid)
+            if bars:
+                return bars
+        except Exception:
+            continue
+    return []
 
 
 def fetch_share(secid, code):
@@ -553,6 +591,11 @@ def main(mode):
     note = "注：以上仅为公开量价数据推断，不代表已确认的交易主体。"
     text = "【ETF尾盘放量预警】%s\n%s\n%s" % (today, "\n".join(alerts), note)
     print(text)
+
+    dry = os.environ.get("ETF_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+    if dry:
+        return 0
+
     push_feishu(text, "\n\n".join(md_alerts) + "\n\n" + note,
                 "ETF尾盘放量预警 %s" % today)
 
