@@ -498,7 +498,7 @@ def build_md_line(row, prev, conclusion):
             % (row["ratio"], row["p90"], row["median"],
                diff_pp, multiple, extra_pct))
     if row["hit5"]:
-        lines.append("最后5分钟占比 **%.2f%%**（预警线 %.1f%%）"
+        lines.append("<font color='red'>最后5分钟占比 **%.2f%%**（预警线 %.1f%%）</font>"
                      % (row["ratio5"], row["p90_5"]))
 
     return (
@@ -700,16 +700,14 @@ def main(mode, target_date=None):
     alerts = [build_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
     md_alerts = [build_md_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
 
-    note = "注：以上仅为公开量价数据推断，不代表已确认的交易主体。"
-    text = "【ETF尾盘放量预警】%s\n%s\n%s" % (
-        today, "\n".join(alerts), note)
+    text = "【ETF尾盘放量预警】%s\n%s" % (today, "\n".join(alerts))
     print(text)
 
     dry = os.environ.get("ETF_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     if dry:
         return 0
 
-    push_feishu(text, "\n\n".join(md_alerts) + "\n\n" + note,
+    push_feishu(text, "\n\n".join(md_alerts),
                 "ETF尾盘放量预警 %s" % today)
 
     if mode == "cloud":
