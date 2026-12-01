@@ -1,0 +1,47 @@
+name: ETF Tail Alert
+
+on:
+  schedule:
+    # 15:10 Asia/Shanghai (07:10 UTC), Monday-Friday
+    - cron: '10 7 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: etf-tail-alert
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run ETF tail alert
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+        run: python etf_tail_alert.py --mode cloud
+
+      - name: Commit state and share snapshot
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state etf_shares_snapshot.csv || true
+          if git diff --cached --quiet; then
+            echo "no state change"
+          else
+            git commit -m "chore: update ETF alert state $(date -u +%F)"
+            git pull --rebase origin main || true
+            git push || true
+          fi

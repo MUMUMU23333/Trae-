@@ -1,0 +1,575 @@
+# -*- coding: utf-8 -*-
+"""ETF 尾盘30分钟放量预警（收盘后运行）
+
+规则：
+  - 尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量
+  - 触发条件：尾盘占比 > 预警线（常态期 P90）
+  - 触发时输出：ETF、较常态中位放量幅度、当日及尾盘涨跌、单日份额确认
+  - 未触发：不输出、不推送
+份额说明：使用东方财富行情里的总份额字段（f84，单位为份），并保存每日快照；
+         单日净增 = 当日快照 - 上一记录快照，对应最新披露口径（通常为 T-1）。
+可选：设置环境变量 FEISHU_WEBHOOK（及 FEISHU_SECRET）后，触发时推送到飞书群机器人。
+"""
+import argparse
+import base64
+import csv
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import Counter
+
+import requests
+
+# code, secid, name, 常态中位(%), 预警线P90(%)
+ETFS = [
+    ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.5, 26.0),
+    ("159915", "0.159915", "创业板ETF易方达", 9.7, 14.4),
+    ("510310", "1.510310", "沪深300ETF易方达", 16.7, 34.1),
+    ("588000", "1.588000", "科创50ETF华夏", 11.2, 17.8),
+    ("512100", "1.512100", "中证1000ETF南方", 14.9, 22.7),
+    ("510050", "1.510050", "上证50ETF华夏", 16.0, 24.1),
+]
+
+# 同指数分组，用于判断是否多只ETF同步异动
+GROUPS = {
+    "510300": "沪深300", "510310": "沪深300",
+    "159915": "创业板", "588000": "科创50",
+    "512100": "中证1000", "510050": "上证50",
+}
+
+KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
+SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q=%s"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(BASE_DIR, "etf_tail_alert_log.csv")
+SNAP_FILE = os.path.join(BASE_DIR, "etf_shares_snapshot.csv")
+CONFIG_FILE = os.path.join(BASE_DIR, "etf_alert_config.json")
+REPO_SLUG = "MUMUMU23333/Trae-"
+RAW_BASE = "https://raw.githubusercontent.com/%s/main" % REPO_SLUG
+STATE_DIR = os.path.join(BASE_DIR, "state")
+LAST_RUN_FILE = os.path.join(STATE_DIR, "last_run.json")
+LOCAL_PUSH_FILE = os.path.join(STATE_DIR, "local_push.json")
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://quote.eastmoney.com/",
+})
+
+
+def request_json(url, params, retries=3):
+    last = None
+    for i in range(retries):
+        try:
+            resp = SESSION.get(url, params=params, timeout=12)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            last = exc
+            time.sleep(0.6 * (i + 1))
+    raise last
+
+
+def market_symbol(secid):
+    num = secid.split(".")[1]
+    return ("sh" if secid.startswith("1.") else "sz") + num
+
+
+def fetch_30min(secid):
+    """优先用新浪30分钟K线，失败时回退东方财富。"""
+    try:
+        data = request_json(SINA_KLINE_URL, {
+            "symbol": market_symbol(secid), "scale": "30",
+            "ma": "no", "datalen": "200"}, retries=2)
+        bars = []
+        for item in data or []:
+            bars.append({
+                "dt": item["day"],
+                "close": float(item["close"]),
+                "volume": float(item["volume"]),
+            })
+        if bars:
+            return bars
+    except Exception:
+        pass
+
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "klt": "30",
+        "fqt": "0",
+        "beg": "0",
+        "end": "20500101",
+        "lmt": "300",
+    }
+    resp = request_json(KLINE_URL, params)
+    data = resp.get("data") or {}
+    bars = []
+    for line in data.get("klines", []):
+        p = line.split(",")
+        if len(p) < 7:
+            continue
+        bars.append({
+            "dt": p[0],
+            "close": float(p[2]),
+            "volume": float(p[5]),
+        })
+    return bars
+
+
+def fetch_share(secid, code):
+    """返回 (最新价, 总份额份数)；优先东方财富，失败回退腾讯行情。"""
+    try:
+        d = request_json(QUOTE_URL, {"secid": secid, "fields": "f43,f84"},
+                         retries=1).get("data") or {}
+        price = float(d.get("f43")) / 1000.0
+        shares = float(d.get("f84"))
+        if shares > 0:
+            return price, shares
+    except Exception:
+        pass
+    try:
+        resp = SESSION.get(TENCENT_QUOTE_URL % market_symbol(secid), timeout=8)
+        resp.encoding = "gbk"
+        parts = resp.text.split('"')[1].split("~")
+        price = float(parts[3])
+        shares = float(parts[72])
+        if shares > 0:
+            return price, shares
+    except Exception:
+        pass
+    return None, None
+
+
+def load_prev_snapshots(today):
+    prev = {}
+    if not os.path.exists(SNAP_FILE):
+        return prev
+    try:
+        with open(SNAP_FILE, "r", newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                if r["date"] < today:
+                    if r["code"] not in prev or r["date"] > prev[r["code"]]["date"]:
+                        prev[r["code"]] = r
+    except Exception:
+        return {}
+    return prev
+
+
+def save_snapshots(today, records):
+    rows = []
+    if os.path.exists(SNAP_FILE):
+        try:
+            with open(SNAP_FILE, "r", newline="", encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+        except Exception:
+            rows = []
+    rows = [r for r in rows if not (r["date"] == today and r["code"] in records)]
+    for code, rec in records.items():
+        rows.append({"date": today, "code": code,
+                     "shares": "%.0f" % rec["shares"],
+                     "price": "%.3f" % rec["price"]})
+    with open(SNAP_FILE, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["date", "code", "shares", "price"])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def analyze(etf, today):
+    code, secid, name, median, p90 = etf
+    try:
+        bars = fetch_30min(secid)
+    except Exception as exc:
+        return None, "fetch_error:%s" % exc
+
+    days = {}
+    for b in bars:
+        days.setdefault(b["dt"][:10], []).append(b)
+    if today not in days:
+        return None, "no_data_today"
+    today_bars = sorted(days[today], key=lambda x: x["dt"])
+    if len(today_bars) < 5:
+        return None, "incomplete_today"
+
+    total = sum(b["volume"] for b in today_bars)
+    if total <= 0:
+        return None, "zero_volume"
+    tail = today_bars[-1]["volume"]
+    ratio = tail / total * 100
+
+    close = today_bars[-1]["close"]
+    prev_dates = sorted(d for d in days if d < today)
+    day_chg = None
+    if prev_dates:
+        prev_bars = sorted(days[prev_dates[-1]], key=lambda x: x["dt"])
+        prev_close = prev_bars[-1]["close"]
+        if prev_close:
+            day_chg = (close - prev_close) / prev_close * 100
+
+    tail_chg = None
+    for b in today_bars:
+        if b["dt"][11:16] == "14:30" and b["close"]:
+            tail_chg = (close - b["close"]) / b["close"] * 100
+
+    price, shares = fetch_share(secid, code)
+
+    row = {
+        "date": today,
+        "code": code,
+        "name": name,
+        "ratio": ratio,
+        "median": median,
+        "p90": p90,
+        "day_chg": day_chg,
+        "tail_chg": tail_chg,
+        "price": price,
+        "shares": shares,
+        "triggered": ratio > p90,
+    }
+    return row, "ok"
+
+
+def direction(chg):
+    if chg is None:
+        return "涨跌未知"
+    if chg > 0.005:
+        return "上涨"
+    if chg < -0.005:
+        return "下跌"
+    return "平盘"
+
+
+def share_delta_yi(row, prev):
+    if not prev or not row.get("shares"):
+        return None
+    try:
+        return (row["shares"] - float(prev["shares"])) / 1e8
+    except Exception:
+        return None
+
+
+def infer_conclusion(row, group_count, delta):
+    """基于尾盘方向、放量倍数、同指数联动、份额变化做量价特征推断。"""
+    tail = row["tail_chg"]
+    day = row["day_chg"]
+    if tail is None:
+        action = "尾盘大额成交（方向未知）"
+    elif tail > 0.05:
+        if day is not None and day < 0:
+            action = "尾盘承接迹象（买盘占优，交易主体未确认）"
+        else:
+            action = "尾盘买盘占优（大额买入迹象，交易主体未确认）"
+    elif tail < -0.05:
+        if day is not None and day < 0:
+            action = "尾盘打压迹象（卖盘占优，交易主体未确认）"
+        else:
+            action = "尾盘卖盘占优（大额卖出迹象，交易主体未确认）"
+    else:
+        action = "尾盘大额换手（方向不明）"
+
+    score = 0
+    if row["ratio"] >= row["median"] * 2:
+        score += 1
+    if row["ratio"] >= row["median"] * 3:
+        score += 1
+    if group_count >= 2:
+        score += 1
+    if delta is not None:
+        if "买入" in action and delta > 0:
+            score += 1
+        elif "卖出" in action and delta < 0:
+            score += 1
+        elif "买入" in action and delta < 0:
+            score -= 1
+        elif "卖出" in action and delta > 0:
+            score -= 1
+
+    conf = "高" if score >= 3 else ("中" if score >= 1 else "低")
+    if "方向不明" in action or "方向未知" in action:
+        conf = "低"
+    return action, conf
+
+
+def share_text(row, prev):
+    if not row.get("shares"):
+        return "份额确认：数据获取失败"
+    total_yi = row["shares"] / 1e8
+    if not prev:
+        return "份额确认：总份额 %.1f亿份（首次记录，单日净增待次日确认）" % total_yi
+    try:
+        prev_shares = float(prev["shares"])
+    except Exception:
+        return "份额确认：总份额 %.1f亿份（历史份额异常）" % total_yi
+    delta = (row["shares"] - prev_shares) / 1e8
+    pct = delta / (prev_shares / 1e8) * 100 if prev_shares else 0.0
+    price = row.get("price") or 0.0
+    amount = delta * price
+    return ("份额确认：总份额 %.1f亿份，较%s净增 %+.1f亿份（%+.1f%%），约 %+.1f亿元"
+            % (total_yi, prev["date"], delta, pct, amount))
+
+
+def build_line(row, prev, conclusion):
+    diff_pp = row["ratio"] - row["median"]
+    multiple = row["ratio"] / row["median"]
+    extra_pct = (multiple - 1) * 100
+    chg = row["day_chg"]
+    tail = row["tail_chg"]
+    chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
+    tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
+    return (
+        "%s %s：尾盘占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%）\n"
+        "  较常态中位放量 +%.1f个百分点（%.2f倍，+%.0f%%）；当日 %s%s → %s\n"
+        "  %s"
+        % (
+            row["code"], row["name"], row["ratio"], row["p90"], row["median"],
+            diff_pp, multiple, extra_pct, chg_txt, tail_txt, conclusion,
+            share_text(row, prev),
+        )
+    )
+
+
+def build_md_line(row, prev, conclusion):
+    """飞书卡片用 Markdown，关键数字加粗。"""
+    diff_pp = row["ratio"] - row["median"]
+    multiple = row["ratio"] / row["median"]
+    extra_pct = (multiple - 1) * 100
+    chg = row["day_chg"]
+    tail = row["tail_chg"]
+    chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
+    tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
+    return (
+        "**%s %s**\n"
+        "尾盘占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%）\n"
+        "较常态中位放量 **+%.1f个百分点（%.2f倍，+%.0f%%）**\n"
+        "当日 %s%s → **%s**\n"
+        "份额确认：%s"
+        % (
+            row["code"], row["name"], row["ratio"], row["p90"], row["median"],
+            diff_pp, multiple, extra_pct, chg_txt, tail_txt, conclusion,
+            share_text(row, prev),
+        )
+    )
+
+
+def append_log(rows, prev_map):
+    exists = os.path.exists(LOG_FILE)
+    with open(LOG_FILE, "a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        if not exists:
+            writer.writerow(["date", "code", "name", "tail_ratio", "median",
+                             "p90", "day_chg", "tail_chg", "triggered",
+                             "shares_yi", "share_chg_yi", "share_chg_pct"])
+        for r in rows:
+            shares_yi = "" if not r.get("shares") else "%.2f" % (r["shares"] / 1e8)
+            chg_yi = pct = ""
+            prev = prev_map.get(r["code"])
+            if prev and r.get("shares"):
+                try:
+                    d = (r["shares"] - float(prev["shares"])) / 1e8
+                    chg_yi = "%.2f" % d
+                    pct = "%.2f" % (d / (float(prev["shares"]) / 1e8) * 100)
+                except Exception:
+                    pass
+            writer.writerow([
+                r["date"], r["code"], r["name"], "%.2f" % r["ratio"],
+                r["median"], r["p90"],
+                "" if r["day_chg"] is None else "%.2f" % r["day_chg"],
+                "" if r["tail_chg"] is None else "%.2f" % r["tail_chg"],
+                int(r["triggered"]), shares_yi, chg_yi, pct,
+            ])
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def push_feishu(text, markdown=None, title=None):
+    cfg = load_config()
+    webhook = (os.environ.get("FEISHU_WEBHOOK") or cfg.get("feishu_webhook") or "").strip()
+    if not webhook:
+        return
+    extra = {}
+    secret = (os.environ.get("FEISHU_SECRET") or cfg.get("feishu_secret") or "").strip()
+    if secret:
+        ts = str(int(time.time()))
+        string_to_sign = "%s\n%s" % (ts, secret)
+        sign = base64.b64encode(hmac.new(
+            string_to_sign.encode("utf-8"), b"", hashlib.sha256).digest()).decode()
+        extra["timestamp"] = ts
+        extra["sign"] = sign
+
+    if markdown:
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text",
+                          "content": title or "ETF尾盘放量预警"},
+                "template": "red",
+            },
+            "elements": [{"tag": "div",
+                          "text": {"tag": "lark_md", "content": markdown}}],
+        }
+        payload = {"msg_type": "interactive", "card": card}
+        payload.update(extra)
+    else:
+        payload = {"msg_type": "text", "content": {"text": text}}
+        payload.update(extra)
+
+    try:
+        resp = requests.post(webhook, json=payload, timeout=10)
+        if markdown:
+            try:
+                code = resp.json().get("code")
+            except Exception:
+                code = None
+            if code not in (0, None):
+                fallback = {"msg_type": "text", "content": {"text": text}}
+                fallback.update(extra)
+                requests.post(webhook, json=fallback, timeout=10)
+    except Exception:
+        pass
+
+
+def cn_now():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def cn_today():
+    return cn_now().strftime("%Y-%m-%d")
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def fetch_remote_last_run():
+    try:
+        url = RAW_BASE + "/state/last_run.json?t=%d" % int(time.time())
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return {}
+
+
+def commit_local_marker(obj):
+    """本机兜底推送成功后，尽力把标记写回 GitHub，供云端跳过。"""
+    write_json(LOCAL_PUSH_FILE, obj)
+    try:
+        path = "/repos/%s/contents/state/local_push.json" % REPO_SLUG
+        sha = None
+        got = subprocess.run(["gh", "api", path], capture_output=True,
+                             text=True, timeout=20)
+        if got.returncode == 0:
+            try:
+                sha = json.loads(got.stdout).get("sha")
+            except Exception:
+                sha = None
+        content = base64.b64encode(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode()
+        cmd = ["gh", "api", "--method", "PUT", path,
+               "-f", "message=chore: local fallback pushed",
+               "-f", "content=" + content, "-f", "branch=main"]
+        if sha:
+            cmd += ["-f", "sha=" + sha]
+        subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception:
+        pass
+
+
+def main(mode):
+    today = cn_today()
+
+    marker = read_json(LOCAL_PUSH_FILE)
+    local_pushed = marker.get("date") == today and marker.get("pushed")
+
+    if mode == "cloud" and local_pushed:
+        write_json(LAST_RUN_FILE, {
+            "date": today, "status": "skipped_local", "alerts": 0,
+            "pushed": True, "mode": "cloud", "ts": cn_now().isoformat()})
+        return 0
+    if mode == "fallback":
+        if local_pushed:
+            return 0
+        remote = fetch_remote_last_run()
+        if remote.get("date") == today and remote.get("status") == "ok":
+            return 0
+
+    prev_map = load_prev_snapshots(today)
+    rows = []
+    snapshots = {}
+    for etf in ETFS:
+        row, status = analyze(etf, today)
+        if row:
+            rows.append(row)
+            if row.get("shares") and row.get("price"):
+                snapshots[row["code"]] = {"shares": row["shares"], "price": row["price"]}
+    if rows:
+        append_log(rows, prev_map)
+    if snapshots:
+        save_snapshots(today, snapshots)
+
+    triggered = [r for r in rows if r["triggered"]]
+    if not triggered:
+        if mode == "cloud":
+            write_json(LAST_RUN_FILE, {
+                "date": today, "status": "ok", "alerts": 0,
+                "pushed": False, "mode": "cloud", "ts": cn_now().isoformat()})
+        return 0
+
+    group_counts = Counter(GROUPS.get(r["code"], r["code"]) for r in triggered)
+    for r in triggered:
+        prev = prev_map.get(r["code"])
+        action, conf = infer_conclusion(
+            r, group_counts[GROUPS.get(r["code"], r["code"])],
+            share_delta_yi(r, prev))
+        r["conclusion"] = "%s｜信号强度：%s" % (action, conf)
+
+    alerts = [build_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
+    md_alerts = [build_md_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
+
+    note = "注：以上仅为公开量价数据推断，不代表已确认的交易主体。"
+    text = "【ETF尾盘放量预警】%s\n%s\n%s" % (today, "\n".join(alerts), note)
+    print(text)
+    push_feishu(text, "\n\n".join(md_alerts) + "\n\n" + note,
+                "ETF尾盘放量预警 %s" % today)
+
+    if mode == "cloud":
+        write_json(LAST_RUN_FILE, {
+            "date": today, "status": "ok", "alerts": len(triggered),
+            "pushed": True, "mode": "cloud", "ts": cn_now().isoformat()})
+    elif mode == "fallback":
+        commit_local_marker({
+            "date": today, "pushed": True, "alerts": len(triggered),
+            "ts": cn_now().isoformat()})
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["cloud", "fallback", "local"],
+                        default="local")
+    args = parser.parse_args()
+    sys.exit(main(args.mode))
