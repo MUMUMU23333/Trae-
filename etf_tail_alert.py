@@ -25,22 +25,36 @@ from collections import Counter
 
 import requests
 
-# code, secid, name, 30分钟常态中位(%), 30分钟预警线P90(%), 5分钟预警线P90(%)
+# code, secid, name, 单只30分钟中位, 单只30分钟P90, 单只5分钟P90
 ETFS = [
     ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.5, 26.0, 9.7),
-    ("159915", "0.159915", "创业板ETF易方达", 9.7, 14.4, 3.1),
     ("510310", "1.510310", "沪深300ETF易方达", 16.7, 34.1, 7.0),
-    ("588000", "1.588000", "科创50ETF华夏", 11.2, 17.8, 3.1),
-    ("512100", "1.512100", "中证1000ETF南方", 14.9, 22.7, 3.3),
+    ("510330", "1.510330", "沪深300ETF华夏", 17.72, 76.88, 6.92),
+    ("159919", "0.159919", "沪深300ETF嘉实", 17.4, 68.04, 13.4),
     ("510050", "1.510050", "上证50ETF华夏", 16.0, 24.1, 8.1),
+    ("510500", "1.510500", "中证500ETF南方", 15.46, 29.36, 5.08),
+    ("512100", "1.512100", "中证1000ETF南方", 14.9, 22.7, 3.3),
+    ("588000", "1.588000", "科创50ETF华夏", 11.2, 17.8, 3.1),
+    ("588080", "1.588080", "科创50ETF易方达", 11.14, 21.75, 2.54),
+    ("159915", "0.159915", "创业板ETF易方达", 9.7, 14.4, 3.1),
 ]
 
-# 同指数分组，用于判断是否多只ETF同步异动
-GROUPS = {
-    "510300": "沪深300", "510310": "沪深300",
-    "159915": "创业板", "588000": "科创50",
-    "512100": "中证1000", "510050": "上证50",
-}
+# 同指数合并统计：把同一指数的多只ETF成交量加总后计算占比
+GROUPS = [
+    {"name": "沪深300",
+     "codes": ["510300", "510310", "510330", "159919"],
+     "median": 18.78, "p90": 62.8, "p90_5": 11.96},
+    {"name": "上证50", "codes": ["510050"],
+     "median": 18.74, "p90": 46.05, "p90_5": 8.09},
+    {"name": "中证500", "codes": ["510500"],
+     "median": 15.46, "p90": 29.36, "p90_5": 5.08},
+    {"name": "中证1000", "codes": ["512100"],
+     "median": 14.23, "p90": 31.59, "p90_5": 3.3},
+    {"name": "科创50", "codes": ["588000", "588080"],
+     "median": 11.98, "p90": 26.44, "p90_5": 3.88},
+    {"name": "创业板", "codes": ["159915"],
+     "median": 11.37, "p90": 20.78, "p90_5": 3.09},
+]
 
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
@@ -336,6 +350,8 @@ def analyze(etf, today):
     price, shares = fetch_share(secid, code)
 
     ratio5 = None
+    total5 = 0.0
+    last5 = 0.0
     try:
         bars5 = fetch_5min(secid)
         days5 = {}
@@ -345,7 +361,8 @@ def analyze(etf, today):
         if (len(today5) >= 40 and today5[-1]["dt"][11:16] == "15:00"):
             total5 = sum(b["volume"] for b in today5)
             if total5 > 0:
-                ratio5 = today5[-1]["volume"] / total5 * 100
+                last5 = today5[-1]["volume"]
+                ratio5 = last5 / total5 * 100
     except Exception:
         ratio5 = None
 
@@ -363,6 +380,10 @@ def analyze(etf, today):
         "p90_5": p90_5,
         "hit30": hit30,
         "hit5": hit5,
+        "vol_total": total,
+        "vol_tail30": tail,
+        "vol_total5": total5,
+        "vol_tail5": last5,
         "day_chg": day_chg,
         "tail_chg": tail_chg,
         "price": price,
@@ -649,6 +670,79 @@ def commit_local_marker(obj):
         pass
 
 
+def build_group_rows(rows, prev_map):
+    """同一指数的多只ETF按成交量合并，计算组级占比。"""
+    by_code = {r["code"]: r for r in rows}
+    out = []
+    for g in GROUPS:
+        members = [by_code[c] for c in g["codes"] if c in by_code]
+        if len(members) != len(g["codes"]):
+            continue
+        total = sum(r["vol_total"] for r in members)
+        tail = sum(r["vol_tail30"] for r in members)
+        if total <= 0:
+            continue
+        ratio = tail / total * 100
+
+        total5 = sum(r["vol_total5"] for r in members)
+        tail5 = sum(r["vol_tail5"] for r in members)
+        ratio5 = (tail5 / total5 * 100) if total5 > 0 else None
+
+        def wavg(key, weight_key):
+            pairs = [(r[key], r[weight_key]) for r in members
+                     if r.get(key) is not None and r.get(weight_key)]
+            if not pairs:
+                return None
+            sw = sum(w for _, w in pairs)
+            return sum(v * w for v, w in pairs) / sw if sw else None
+
+        shares_sum = sum(r.get("shares") or 0 for r in members)
+        price = 0.0
+        if shares_sum:
+            price = sum((r.get("shares") or 0) * (r.get("price") or 0)
+                        for r in members) / shares_sum
+
+        prev_shares = 0.0
+        prev_date = None
+        for c in g["codes"]:
+            p = prev_map.get(c)
+            if not p:
+                continue
+            try:
+                prev_shares += float(p["shares"])
+                prev_date = p["date"]
+            except Exception:
+                continue
+        prev_group = ({"shares": prev_shares, "date": prev_date}
+                      if prev_shares else None)
+
+        row = {
+            "code": g["name"],
+            "name": "（%s）" % "/".join(g["codes"]),
+            "members": g["codes"],
+            "ratio": ratio,
+            "ratio5": ratio5,
+            "median": g["median"],
+            "p90": g["p90"],
+            "p90_5": g["p90_5"],
+            "hit30": ratio > g["p90"],
+            "hit5": ratio5 is not None and ratio5 > g["p90_5"],
+            "vol_total": total,
+            "vol_tail30": tail,
+            "vol_total5": total5,
+            "vol_tail5": tail5,
+            "day_chg": wavg("day_chg", "vol_total"),
+            "tail_chg": wavg("tail_chg", "vol_tail30"),
+            "price": price,
+            "shares": shares_sum,
+            "member_hits": sum(1 for r in members if r["triggered"]),
+        }
+        row["triggered"] = row["hit30"] or row["hit5"]
+        row["prev"] = prev_group
+        out.append(row)
+    return out
+
+
 def main(mode, target_date=None):
     today = target_date or cn_today()
 
@@ -681,7 +775,8 @@ def main(mode, target_date=None):
     if snapshots:
         save_snapshots(today, snapshots)
 
-    triggered = [r for r in rows if r["triggered"]]
+    group_rows = build_group_rows(rows, prev_map)
+    triggered = [r for r in group_rows if r["triggered"]]
     if not triggered:
         if mode == "cloud":
             write_json(LAST_RUN_FILE, {
@@ -689,16 +784,13 @@ def main(mode, target_date=None):
                 "pushed": False, "mode": "cloud", "ts": cn_now().isoformat()})
         return 0
 
-    group_counts = Counter(GROUPS.get(r["code"], r["code"]) for r in triggered)
     for r in triggered:
-        prev = prev_map.get(r["code"])
         action, conf = infer_conclusion(
-            r, group_counts[GROUPS.get(r["code"], r["code"])],
-            share_delta_yi(r, prev))
+            r, r["member_hits"], share_delta_yi(r, r.get("prev")))
         r["conclusion"] = "%s｜信号强度：%s" % (action, conf)
 
-    alerts = [build_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
-    md_alerts = [build_md_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
+    alerts = [build_line(r, r.get("prev"), r["conclusion"]) for r in triggered]
+    md_alerts = [build_md_line(r, r.get("prev"), r["conclusion"]) for r in triggered]
 
     text = "【ETF尾盘放量预警】%s\n%s" % (today, "\n".join(alerts))
     print(text)
