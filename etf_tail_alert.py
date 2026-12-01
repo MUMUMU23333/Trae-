@@ -461,26 +461,22 @@ def build_line(row, prev, conclusion):
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
-    status30 = "触发" if row["hit30"] else "未触发"
-    if row.get("ratio5") is None:
-        r5_txt, status5 = "数据缺失", "无法判断"
-    else:
-        r5_txt = "%.2f%%" % row["ratio5"]
-        status5 = "触发" if row["hit5"] else "未触发"
+
+    lines = []
+    if row["hit30"]:
+        lines.append(
+            "  尾盘30分钟占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%），"
+            "较常态中位 %+.1f个百分点（%.2f倍，%+.0f%%）"
+            % (row["ratio"], row["p90"], row["median"],
+               diff_pp, multiple, extra_pct))
+    if row["hit5"]:
+        lines.append("  最后5分钟占比 %.2f%%（预警线 %.1f%%）"
+                     % (row["ratio5"], row["p90_5"]))
+
     return (
-        "%s %s：\n"
-        "  尾盘30分钟占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%）→ %s，"
-        "较常态中位 %+.1f个百分点（%.2f倍，%+.0f%%）\n"
-        "  最后5分钟占比 %s（预警线 %.1f%%）→ %s\n"
-        "  当日 %s%s → %s\n"
-        "  %s"
-        % (
-            row["code"], row["name"], row["ratio"], row["p90"], row["median"],
-            status30, diff_pp, multiple, extra_pct,
-            r5_txt, row["p90_5"], status5,
-            chg_txt, tail_txt, conclusion,
-            share_text(row, prev),
-        )
+        "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
+        % (row["code"], row["name"], "\n".join(lines),
+           chg_txt, tail_txt, conclusion, share_text(row, prev))
     )
 
 
@@ -493,26 +489,22 @@ def build_md_line(row, prev, conclusion):
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
-    status30 = "触发" if row["hit30"] else "未触发"
-    if row.get("ratio5") is None:
-        r5_txt, status5 = "数据缺失", "无法判断"
-    else:
-        r5_txt = "%.2f%%" % row["ratio5"]
-        status5 = "触发" if row["hit5"] else "未触发"
+
+    lines = []
+    if row["hit30"]:
+        lines.append(
+            "尾盘30分钟占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%），"
+            "较常态中位 **%+.1f个百分点（%.2f倍，%+.0f%%）**"
+            % (row["ratio"], row["p90"], row["median"],
+               diff_pp, multiple, extra_pct))
+    if row["hit5"]:
+        lines.append("最后5分钟占比 **%.2f%%**（预警线 %.1f%%）"
+                     % (row["ratio5"], row["p90_5"]))
+
     return (
-        "**%s %s**\n"
-        "尾盘30分钟占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%）→ **%s**，"
-        "较常态中位 **%+.1f个百分点（%.2f倍，%+.0f%%）**\n"
-        "最后5分钟占比 **%s**（预警线 %.1f%%）→ **%s**\n"
-        "当日 %s%s → **%s**\n"
-        "份额确认：%s"
-        % (
-            row["code"], row["name"], row["ratio"], row["p90"], row["median"],
-            status30, diff_pp, multiple, extra_pct,
-            r5_txt, row["p90_5"], status5,
-            chg_txt, tail_txt, conclusion,
-            share_text(row, prev),
-        )
+        "**%s %s**\n%s\n当日 %s%s → **%s**\n份额确认：%s"
+        % (row["code"], row["name"], "\n".join(lines),
+           chg_txt, tail_txt, conclusion, share_text(row, prev))
     )
 
 
@@ -708,26 +700,16 @@ def main(mode, target_date=None):
     alerts = [build_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
     md_alerts = [build_md_line(r, prev_map.get(r["code"]), r["conclusion"]) for r in triggered]
 
-    hits5 = [r for r in triggered if r.get("hit5")]
-    if hits5:
-        s5 = "；".join("%s %.2f%%（P90 %.1f%%）"
-                       % (r["code"], r["ratio5"], r["p90_5"]) for r in hits5)
-        header5 = "最后5分钟触发：%s\n" % s5
-        md_header5 = "**最后5分钟触发：** %s\n\n" % s5
-    else:
-        header5 = "最后5分钟：无触发\n"
-        md_header5 = "最后5分钟：无触发\n\n"
-
     note = "注：以上仅为公开量价数据推断，不代表已确认的交易主体。"
-    text = "【ETF尾盘放量预警】%s\n%s%s\n%s" % (
-        today, header5, "\n".join(alerts), note)
+    text = "【ETF尾盘放量预警】%s\n%s\n%s" % (
+        today, "\n".join(alerts), note)
     print(text)
 
     dry = os.environ.get("ETF_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     if dry:
         return 0
 
-    push_feishu(text, md_header5 + "\n\n".join(md_alerts) + "\n\n" + note,
+    push_feishu(text, "\n\n".join(md_alerts) + "\n\n" + note,
                 "ETF尾盘放量预警 %s" % today)
 
     if mode == "cloud":
