@@ -253,6 +253,23 @@ def save_snapshots(today, records):
         writer.writerows(rows)
 
 
+CUM_BASE_DATE = "2026-09-30"
+# 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
+BASE_SHARES = {
+    "510300": 24119741093,
+    "510310": 12031855657,
+    "510330": 7489181349,
+    "159919": 6866243871,
+    "510050": 23022683694,
+    "510500": 9436517841,
+    "512100": 7565310372,
+    "159845": 2276399657,
+    "588000": 58237416333,
+    "588080": 29068331008,
+    "159915": 20615169245,
+}
+
+
 def analyze(etf, today):
     code, secid, name, median, p90, p90_5 = etf
     try:
@@ -409,13 +426,17 @@ def share_text(row, prev):
         amount = row["shares"] * (row.get("price") or 0)
     amount_txt = "（约 %.1f亿元）" % (amount / 1e8) if amount else ""
     if not prev:
-        return ("份额确认：总份额 %.1f亿份%s，首次记录，单日净增待次日确认"
+        line = ("份额确认：总份额 %.1f亿份%s，首次记录，单日净增待次日确认"
                 % (total_yi, amount_txt))
+        cum = cumulative_text(row)
+        return line + ("\n" + cum if cum else "")
     try:
         prev_shares = float(prev["shares"])
     except Exception:
-        return ("份额确认：总份额 %.1f亿份%s（历史份额异常）"
+        line = ("份额确认：总份额 %.1f亿份%s（历史份额异常）"
                 % (total_yi, amount_txt))
+        cum = cumulative_text(row)
+        return line + ("\n" + cum if cum else "")
     delta = (row["shares"] - prev_shares) / 1e8
     pct = delta / (prev_shares / 1e8) * 100 if prev_shares else 0.0
     price = row.get("price") or 0.0
@@ -428,7 +449,25 @@ def share_text(row, prev):
     else:
         change_txt = ("较%s减少 %.1f亿份（%+.1f%%），约 %.1f亿元"
                       % (prev["date"], abs(delta), pct, amount_chg))
-    return "份额确认：总份额 %.1f亿份%s，%s" % (total_yi, amount_txt, change_txt)
+    line = "份额确认：总份额 %.1f亿份%s，%s" % (total_yi, amount_txt, change_txt)
+    cum = cumulative_text(row)
+    return line + ("\n" + cum if cum else "")
+
+
+def cumulative_text(row):
+    """本轮累计：与 2026-09-30 的份额对比。"""
+    base = row.get("base_shares") or 0
+    if not base or not row.get("shares"):
+        return ""
+    delta = (row["shares"] - base) / 1e8
+    pct = delta / (base / 1e8) * 100
+    price = row.get("price") or 0.0
+    amount = abs(delta) * price
+    if abs(delta) < 0.05:
+        return "本轮累计：较%s持平" % CUM_BASE_DATE
+    verb = "增加" if delta > 0 else "减少"
+    return ("本轮累计：较%s%s %.1f亿份（%+.1f%%），约 %.1f亿元"
+            % (CUM_BASE_DATE, verb, abs(delta), pct, amount))
 
 
 def build_line(row, prev, conclusion):
@@ -457,7 +496,8 @@ def build_line(row, prev, conclusion):
     return (
         "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
         % (row["code"], row["name"], "\n".join(lines),
-           chg_txt, tail_txt, conclusion, share_text(row, prev))
+           chg_txt, tail_txt, conclusion,
+           share_text(row, prev).replace("\n", "\n  "))
     )
 
 
@@ -735,6 +775,8 @@ def build_group_rows(rows, prev_map):
             "tail_chg": wavg("tail_chg", "vol_tail30"),
             "price": price,
             "shares": shares_sum,
+            "base_shares": sum(BASE_SHARES.get(c, 0)
+                               for c in g["codes"] if c in by_code),
             "amount": sum((r.get("shares") or 0) * (r.get("price") or 0)
                           for r in members),
             "member_hits": len(member_triggers),
