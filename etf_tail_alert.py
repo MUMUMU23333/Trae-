@@ -196,27 +196,33 @@ def fetch_30min(secid):
 
 
 def fetch_share(secid, code):
-    """返回 (最新价, 总份额份数)；优先东方财富，失败回退腾讯行情。"""
+    """返回 (最新价, 总份额份数, 折溢价率%)。"""
+    price, shares, premium = None, None, None
     try:
         d = request_json(QUOTE_URL, {"secid": secid, "fields": "f43,f84"},
                          retries=1).get("data") or {}
         price = float(d.get("f43")) / 1000.0
         shares = float(d.get("f84"))
-        if shares > 0:
-            return price, shares
     except Exception:
         pass
     try:
         resp = SESSION.get(TENCENT_QUOTE_URL % market_symbol(secid), timeout=8)
         resp.encoding = "gbk"
         parts = resp.text.split('"')[1].split("~")
-        price = float(parts[3])
-        shares = float(parts[72])
-        if shares > 0:
-            return price, shares
+        tprice = float(parts[3])
+        tshares = float(parts[72])
+        iopv = float(parts[78]) if parts[78] else 0.0
+        if price is None:
+            price = tprice
+        if shares is None or shares <= 0:
+            shares = tshares
+        if iopv > 0:
+            premium = (tprice - iopv) / iopv * 100
     except Exception:
         pass
-    return None, None
+    if shares and shares > 0:
+        return price, shares, premium
+    return price, None, premium
 
 
 def load_prev_snapshots(today):
@@ -254,6 +260,7 @@ def save_snapshots(today, records):
 
 
 CUM_BASE_DATE = "2026-09-30"
+FLOW_ALERT_YI = 10.0  # 一级申赎金额达到 10 亿元才提示
 # 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
 BASE_SHARES = {
     "510300": 24119741093,
@@ -306,7 +313,7 @@ def analyze(etf, today):
         if b["dt"][11:16] == "14:30" and b["close"]:
             tail_chg = (close - b["close"]) / b["close"] * 100
 
-    price, shares = fetch_share(secid, code)
+    price, shares, premium = fetch_share(secid, code)
 
     ratio5 = None
     total5 = 0.0
@@ -349,6 +356,7 @@ def analyze(etf, today):
         "tail_chg": tail_chg,
         "price": price,
         "shares": shares,
+        "premium": premium,
         "triggered": hit30 or hit5,
     }
     return row, "ok"
@@ -450,8 +458,39 @@ def share_text(row, prev):
         change_txt = ("较%s减少 %.1f亿份（%+.1f%%），约 %.1f亿元"
                       % (prev["date"], abs(delta), pct, amount_chg))
     line = "份额确认：总份额 %.1f亿份%s，%s" % (total_yi, amount_txt, change_txt)
+    parts = [line]
     cum = cumulative_text(row)
-    return line + ("\n" + cum if cum else "")
+    if cum:
+        parts.append(cum)
+    flow = primary_flow_text(row, prev)
+    if flow:
+        parts.append(flow)
+    return "\n".join(parts)
+
+
+def primary_flow_text(row, prev):
+    """一级大额申购/赎回提示：份额变化金额 ≥10亿元且折溢价方向一致。"""
+    if not prev or not row.get("shares"):
+        return ""
+    try:
+        prev_shares = float(prev["shares"])
+    except Exception:
+        return ""
+    delta_yi = (row["shares"] - prev_shares) / 1e8
+    price = row.get("price") or 0.0
+    amount = abs(delta_yi) * price
+    prem = row.get("premium")
+    if amount < FLOW_ALERT_YI or prem is None:
+        return ""
+    if delta_yi > 0 and prem >= 0.10:
+        return ("一级大额申购：+%.1f亿份（约%.1f亿元），溢价%.2f%%"
+                "（机构/做市为主，主体未确认）"
+                % (delta_yi, amount, prem))
+    if delta_yi < 0 and prem <= -0.10:
+        return ("一级净赎回：%.1f亿份（约%.1f亿元），折价%.2f%%"
+                "（机构/做市为主，主体未确认）"
+                % (abs(delta_yi), amount, abs(prem)))
+    return ""
 
 
 def cumulative_text(row):
@@ -774,6 +813,7 @@ def build_group_rows(rows, prev_map):
             "day_chg": wavg("day_chg", "vol_total"),
             "tail_chg": wavg("tail_chg", "vol_tail30"),
             "price": price,
+            "premium": wavg("premium", "vol_total"),
             "shares": shares_sum,
             "base_shares": sum(BASE_SHARES.get(c, 0)
                                for c in g["codes"] if c in by_code),
