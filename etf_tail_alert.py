@@ -424,27 +424,6 @@ def share_text(row, prev):
             % (total_yi, amount_txt, prev["date"], delta, pct, amount_chg))
 
 
-def member_trigger_text(row, md=False):
-    """组内单只 ETF 自身超 P90 的触发摘要。"""
-    chunks = []
-    for t in row.get("member_triggers") or []:
-        parts = []
-        if t["hit30"]:
-            parts.append(
-                ("30分钟 **%.1f%%**（P90 %.1f%%）" if md
-                 else "30分钟 %.1f%%（P90 %.1f%%）")
-                % (t["ratio"], t["p90"]))
-        if t["hit5"]:
-            parts.append(
-                ("<font color='red'>最后5分钟 **%.2f%%**（P90 %.1f%%）</font>"
-                 if md else "最后5分钟 %.2f%%（P90 %.1f%%）")
-                % (t["ratio5"], t["p90_5"]))
-        if parts:
-            code = "**%s**" % t["code"] if md else t["code"]
-            chunks.append("%s %s" % (code, "、".join(parts)))
-    return "；".join(chunks)
-
-
 def build_line(row, prev, conclusion):
     diff_pp = row["ratio"] - row["median"]
     multiple = row["ratio"] / row["median"]
@@ -464,9 +443,6 @@ def build_line(row, prev, conclusion):
     if row["hit5"]:
         lines.append("  最后5分钟占比 %.2f%%（预警线 %.1f%%）"
                      % (row["ratio5"], row["p90_5"]))
-    mt = member_trigger_text(row)
-    if mt:
-        lines.append("  成员触发：%s" % mt)
     if row.get("missing"):
         lines.append("  数据缺失：%s（按其余成员合并计算）"
                      % "/".join(row["missing"]))
@@ -498,9 +474,6 @@ def build_md_line(row, prev, conclusion):
     if row["hit5"]:
         lines.append("<font color='red'>最后5分钟占比 **%.2f%%**（预警线 %.1f%%）</font>"
                      % (row["ratio5"], row["p90_5"]))
-    mt = member_trigger_text(row, md=True)
-    if mt:
-        lines.append("成员触发：%s" % mt)
     if row.get("missing"):
         lines.append("数据缺失：%s（按其余成员合并计算）"
                      % "/".join(row["missing"]))
@@ -761,8 +734,7 @@ def build_group_rows(rows, prev_map):
             "member_triggers": member_triggers,
             "missing": missing,
         }
-        row["triggered"] = (row["hit30"] or row["hit5"]
-                            or bool(member_triggers))
+        row["triggered"] = row["hit30"] or row["hit5"]
         row["prev"] = prev_group
         out.append(row)
     return out
