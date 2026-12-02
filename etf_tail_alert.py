@@ -404,18 +404,24 @@ def share_text(row, prev):
     if not row.get("shares"):
         return "份额确认：数据获取失败"
     total_yi = row["shares"] / 1e8
+    amount = row.get("amount")
+    if amount is None:
+        amount = row["shares"] * (row.get("price") or 0)
+    amount_txt = "（约 %.1f亿元）" % (amount / 1e8) if amount else ""
     if not prev:
-        return "份额确认：总份额 %.1f亿份（首次记录，单日净增待次日确认）" % total_yi
+        return ("份额确认：总份额 %.1f亿份%s，首次记录，单日净增待次日确认"
+                % (total_yi, amount_txt))
     try:
         prev_shares = float(prev["shares"])
     except Exception:
-        return "份额确认：总份额 %.1f亿份（历史份额异常）" % total_yi
+        return ("份额确认：总份额 %.1f亿份%s（历史份额异常）"
+                % (total_yi, amount_txt))
     delta = (row["shares"] - prev_shares) / 1e8
     pct = delta / (prev_shares / 1e8) * 100 if prev_shares else 0.0
     price = row.get("price") or 0.0
-    amount = delta * price
-    return ("份额确认：总份额 %.1f亿份，较%s净增 %+.1f亿份（%+.1f%%），约 %+.1f亿元"
-            % (total_yi, prev["date"], delta, pct, amount))
+    amount_chg = delta * price
+    return ("份额确认：总份额 %.1f亿份%s，较%s净增 %+.1f亿份（%+.1f%%），约 %+.1f亿元"
+            % (total_yi, amount_txt, prev["date"], delta, pct, amount_chg))
 
 
 def member_trigger_text(row, md=False):
@@ -500,7 +506,7 @@ def build_md_line(row, prev, conclusion):
                      % "/".join(row["missing"]))
 
     return (
-        "**%s %s**\n%s\n当日 %s%s → **%s**\n份额确认：%s"
+        "**%s %s**\n%s\n当日 %s%s → **%s**\n%s"
         % (row["code"], row["name"], "\n".join(lines),
            chg_txt, tail_txt, conclusion, share_text(row, prev))
     )
@@ -749,6 +755,8 @@ def build_group_rows(rows, prev_map):
             "tail_chg": wavg("tail_chg", "vol_tail30"),
             "price": price,
             "shares": shares_sum,
+            "amount": sum((r.get("shares") or 0) * (r.get("price") or 0)
+                          for r in members),
             "member_hits": len(member_triggers),
             "member_triggers": member_triggers,
             "missing": missing,
