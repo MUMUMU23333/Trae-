@@ -114,27 +114,20 @@ def parse_tencent_bars(block, key):
     return bars
 
 
-def fetch_30min_tencent(secid):
-    """腾讯财经 30 分钟 K 线，作为新浪/东财之外的第三路数据源。"""
+def fetch_tencent_bars(secid, minutes):
+    """腾讯财经分钟 K 线，作为新浪/东财之外的第三路数据源。"""
     sym = market_symbol(secid)
+    period = "m%d" % minutes
     data = request_json(TENCENT_KLINE_URL, {
-        "param": "%s,m30,,320" % sym}, retries=2)
+        "param": "%s,%s,,320" % (sym, period)}, retries=2)
     block = ((data.get("data") or {}).get(sym) or {})
-    return parse_tencent_bars(block, "m30")
+    return parse_tencent_bars(block, period)
 
 
-def fetch_5min_tencent(secid):
-    sym = market_symbol(secid)
-    data = request_json(TENCENT_KLINE_URL, {
-        "param": "%s,m5,,320" % sym}, retries=2)
-    block = ((data.get("data") or {}).get(sym) or {})
-    return parse_tencent_bars(block, "m5")
-
-
-def fetch_30min_sina(secid):
+def fetch_sina_bars(secid, minutes):
     data = request_json(SINA_KLINE_URL, {
-        "symbol": market_symbol(secid), "scale": "30",
-        "ma": "no", "datalen": "200"}, retries=2)
+        "symbol": market_symbol(secid), "scale": str(minutes),
+        "ma": "no", "datalen": "200" if minutes == 30 else "300"}, retries=2)
     bars = []
     for item in data or []:
         bars.append({
@@ -145,12 +138,12 @@ def fetch_30min_sina(secid):
     return bars
 
 
-def fetch_30min_eastmoney(secid):
+def fetch_eastmoney_bars(secid, minutes):
     params = {
         "secid": secid,
         "fields1": "f1,f2,f3",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-        "klt": "30",
+        "klt": str(minutes),
         "fqt": "0",
         "beg": "0",
         "end": "20500101",
@@ -171,88 +164,35 @@ def fetch_30min_eastmoney(secid):
     return bars
 
 
-def fetch_5min_sina(secid):
-    data = request_json(SINA_KLINE_URL, {
-        "symbol": market_symbol(secid), "scale": "5",
-        "ma": "no", "datalen": "300"}, retries=2)
-    bars = []
-    for item in data or []:
-        bars.append({
-            "dt": item["day"],
-            "close": float(item["close"]),
-            "volume": float(item["volume"]),
-        })
-    return bars
-
-
-def fetch_5min_eastmoney(secid):
-    params = {
-        "secid": secid,
-        "fields1": "f1,f2,f3",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-        "klt": "5",
-        "fqt": "0",
-        "beg": "0",
-        "end": "20500101",
-        "lmt": "300",
+def fetch_min(secid, minutes):
+    """分钟K线：新浪 → 腾讯 → 东方财富；可用 ETF_KLINE_SOURCE 强制指定。"""
+    providers = {
+        "sina": lambda: fetch_sina_bars(secid, minutes),
+        "tencent": lambda: fetch_tencent_bars(secid, minutes),
+        "eastmoney": lambda: fetch_eastmoney_bars(secid, minutes),
     }
-    resp = request_json(KLINE_URL, params)
-    data = resp.get("data") or {}
-    bars = []
-    for line in data.get("klines", []):
-        p = line.split(",")
-        if len(p) < 7:
-            continue
-        bars.append({
-            "dt": p[0],
-            "close": float(p[2]),
-            "volume": float(p[5]),
-        })
-    return bars
+    forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
+    names = [forced] if forced in providers else list(providers.keys())
+    label = "%dmin" % minutes
+    for name in names:
+        try:
+            bars = providers[name]()
+            print("[%s] %s %s bars=%d" % (label, secid, name, len(bars or [])),
+                  file=sys.stderr)
+            if bars:
+                return bars
+        except Exception as exc:
+            print("[%s] %s %s error=%s" % (label, secid, name, exc),
+                  file=sys.stderr)
+    return []
 
 
 def fetch_5min(secid):
-    """5分钟K线：新浪 → 腾讯 → 东方财富。"""
-    providers = {
-        "sina": fetch_5min_sina,
-        "tencent": fetch_5min_tencent,
-        "eastmoney": fetch_5min_eastmoney,
-    }
-    forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
-    names = [forced] if forced in providers else list(providers.keys())
-    for name in names:
-        try:
-            bars = providers[name](secid)
-            print("[5min] %s %s bars=%d" % (secid, name, len(bars or [])),
-                  file=sys.stderr)
-            if bars:
-                return bars
-        except Exception as exc:
-            print("[5min] %s %s error=%s" % (secid, name, exc),
-                  file=sys.stderr)
-    return []
+    return fetch_min(secid, 5)
 
 
 def fetch_30min(secid):
-    """数据源顺序：新浪 → 腾讯 → 东方财富；可用 ETF_KLINE_SOURCE 强制指定。"""
-    providers = {
-        "sina": fetch_30min_sina,
-        "tencent": fetch_30min_tencent,
-        "eastmoney": fetch_30min_eastmoney,
-    }
-    forced = os.environ.get("ETF_KLINE_SOURCE", "").strip().lower()
-    names = [forced] if forced in providers else list(providers.keys())
-    for name in names:
-        try:
-            bars = providers[name](secid)
-            print("[kline] %s %s bars=%d" % (secid, name, len(bars or [])),
-                  file=sys.stderr)
-            if bars:
-                return bars
-        except Exception as exc:
-            print("[kline] %s %s error=%s" % (secid, name, exc),
-                  file=sys.stderr)
-    return []
+    return fetch_min(secid, 30)
 
 
 def fetch_share(secid, code):
