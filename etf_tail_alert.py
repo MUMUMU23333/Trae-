@@ -829,8 +829,32 @@ def build_group_rows(rows, prev_map):
     return out
 
 
+def remote_done_today(remote, today):
+    """云端当天已完成且推送过，或收盘后状态 ok，才允许本地跳过。"""
+    if remote.get("date") != today:
+        return False
+    if remote.get("pushed"):
+        return True
+    ts = remote.get("ts") or ""
+    try:
+        dt = datetime.datetime.fromisoformat(ts)
+    except Exception:
+        return False
+    return remote.get("status") == "ok" and dt.hour >= 15
+
+
 def main(mode, target_date=None):
     today = target_date or cn_today()
+
+    if target_date is None and mode in ("cloud", "fallback"):
+        now = cn_now()
+        if now.hour < 15 or (now.hour == 15 and now.minute < 5):
+            print("[guard] 未到收盘，跳过本次运行", file=sys.stderr)
+            if mode == "cloud":
+                write_json(LAST_RUN_FILE, {
+                    "date": today, "status": "premature", "alerts": 0,
+                    "pushed": False, "mode": "cloud", "ts": now.isoformat()})
+            return 0
 
     marker = read_json(LOCAL_PUSH_FILE)
     local_pushed = marker.get("date") == today and marker.get("pushed")
@@ -844,8 +868,7 @@ def main(mode, target_date=None):
         if local_pushed:
             return 0
         remote = fetch_remote_last_run()
-        if remote.get("date") == today and (remote.get("pushed")
-                                            or remote.get("status") == "ok"):
+        if remote_done_today(remote, today):
             return 0
 
     prev_map = load_prev_snapshots(today)
