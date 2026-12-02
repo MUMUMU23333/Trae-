@@ -360,7 +360,9 @@ def analyze(etf, today):
         for b in bars5:
             days5.setdefault(b["dt"][:10], []).append(b)
         today5 = sorted(days5.get(today, []), key=lambda x: x["dt"])
-        if (len(today5) >= 40 and today5[-1]["dt"][11:16] == "15:00"):
+        # 不同数据源对收盘 5 分钟 K 线的时间戳可能是 14:55 或 15:00
+        last_hm = today5[-1]["dt"][11:16] if today5 else ""
+        if len(today5) >= 40 and last_hm in ("14:55", "15:00"):
             total5 = sum(b["volume"] for b in today5)
             if total5 > 0:
                 last5 = today5[-1]["volume"]
@@ -519,6 +521,9 @@ def build_line(row, prev, conclusion):
     mt = member_trigger_text(row)
     if mt:
         lines.append("  成员触发：%s" % mt)
+    if row.get("missing"):
+        lines.append("  数据缺失：%s（按其余成员合并计算）"
+                     % "/".join(row["missing"]))
 
     return (
         "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
@@ -550,6 +555,9 @@ def build_md_line(row, prev, conclusion):
     mt = member_trigger_text(row, md=True)
     if mt:
         lines.append("成员触发：%s" % mt)
+    if row.get("missing"):
+        lines.append("数据缺失：%s（按其余成员合并计算）"
+                     % "/".join(row["missing"]))
 
     return (
         "**%s %s**\n%s\n当日 %s%s → **%s**\n份额确认：%s"
@@ -598,7 +606,8 @@ def push_feishu(text, markdown=None, title=None):
     cfg = load_config()
     webhook = (os.environ.get("FEISHU_WEBHOOK") or cfg.get("feishu_webhook") or "").strip()
     if not webhook:
-        return
+        print("[feishu] 未配置 webhook，跳过推送", file=sys.stderr)
+        return False
     extra = {}
     secret = (os.environ.get("FEISHU_SECRET") or cfg.get("feishu_secret") or "").strip()
     if secret:
@@ -608,6 +617,18 @@ def push_feishu(text, markdown=None, title=None):
             string_to_sign.encode("utf-8"), b"", hashlib.sha256).digest()).decode()
         extra["timestamp"] = ts
         extra["sign"] = sign
+
+    def send(payload):
+        try:
+            resp = requests.post(webhook, json=payload, timeout=10)
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            return resp.status_code, body
+        except Exception as exc:
+            print("[feishu] 推送异常: %s" % exc, file=sys.stderr)
+            return None, {}
 
     if markdown:
         card = {
@@ -626,19 +647,23 @@ def push_feishu(text, markdown=None, title=None):
         payload = {"msg_type": "text", "content": {"text": text}}
         payload.update(extra)
 
-    try:
-        resp = requests.post(webhook, json=payload, timeout=10)
-        if markdown:
-            try:
-                code = resp.json().get("code")
-            except Exception:
-                code = None
-            if code not in (0, None):
-                fallback = {"msg_type": "text", "content": {"text": text}}
-                fallback.update(extra)
-                requests.post(webhook, json=fallback, timeout=10)
-    except Exception:
-        pass
+    status, body = send(payload)
+    code = body.get("code")
+    if status == 200 and code in (0, None):
+        return True
+    print("[feishu] 卡片推送失败: http=%s body=%s" % (status, body),
+          file=sys.stderr)
+
+    if markdown:
+        fallback = {"msg_type": "text", "content": {"text": text}}
+        fallback.update(extra)
+        fstatus, fbody = send(fallback)
+        if fstatus == 200 and fbody.get("code") in (0, None):
+            print("[feishu] 已降级为文本消息推送", file=sys.stderr)
+            return True
+        print("[feishu] 文本降级推送也失败: http=%s body=%s"
+              % (fstatus, fbody), file=sys.stderr)
+    return False
 
 
 def cn_now():
@@ -705,8 +730,14 @@ def build_group_rows(rows, prev_map):
     out = []
     for g in GROUPS:
         members = [by_code[c] for c in g["codes"] if c in by_code]
-        if len(members) != len(g["codes"]):
+        if not members:
+            print("[group] %s 全部成员数据缺失，跳过" % g["name"],
+                  file=sys.stderr)
             continue
+        missing = [c for c in g["codes"] if c not in by_code]
+        if missing:
+            print("[group] %s 缺少成员: %s" % (g["name"], ",".join(missing)),
+                  file=sys.stderr)
         total = sum(r["vol_total"] for r in members)
         tail = sum(r["vol_tail30"] for r in members)
         if total <= 0:
@@ -780,6 +811,7 @@ def build_group_rows(rows, prev_map):
             "shares": shares_sum,
             "member_hits": len(member_triggers),
             "member_triggers": member_triggers,
+            "missing": missing,
         }
         row["triggered"] = (row["hit30"] or row["hit5"]
                             or bool(member_triggers))
@@ -803,18 +835,24 @@ def main(mode, target_date=None):
         if local_pushed:
             return 0
         remote = fetch_remote_last_run()
-        if remote.get("date") == today and remote.get("status") == "ok":
+        if remote.get("date") == today and (remote.get("pushed")
+                                            or remote.get("status") == "ok"):
             return 0
 
     prev_map = load_prev_snapshots(today)
     rows = []
+    statuses = {}
     snapshots = {}
     for etf in ETFS:
         row, status = analyze(etf, today)
+        statuses[etf[0]] = status
         if row:
             rows.append(row)
             if row.get("shares") and row.get("price"):
-                snapshots[row["code"]] = {"shares": row["shares"], "price": row["price"]}
+                snapshots[row["code"]] = {"shares": row["shares"],
+                                          "price": row["price"]}
+        elif status != "no_data_today":
+            print("[fetch] %s %s" % (etf[0], status), file=sys.stderr)
     if rows:
         append_log(rows, prev_map)
     if snapshots:
@@ -822,11 +860,23 @@ def main(mode, target_date=None):
 
     group_rows = build_group_rows(rows, prev_map)
     triggered = [r for r in group_rows if r["triggered"]]
+    missing_all = sorted({c for r in group_rows for c in r.get("missing", [])})
+
+    def write_state(status, alerts=0, pushed=False):
+        if mode != "cloud":
+            return
+        write_json(LAST_RUN_FILE, {
+            "date": today, "status": status, "alerts": alerts,
+            "pushed": pushed, "rows": len(rows), "missing": missing_all,
+            "mode": "cloud", "ts": cn_now().isoformat()})
+
     if not triggered:
-        if mode == "cloud":
-            write_json(LAST_RUN_FILE, {
-                "date": today, "status": "ok", "alerts": 0,
-                "pushed": False, "mode": "cloud", "ts": cn_now().isoformat()})
+        if not rows:
+            # 全部无当日数据：若都是“今天没K线”更像休市，否则是抓取失败
+            holiday = all(s == "no_data_today" for s in statuses.values())
+            write_state("no_data" if holiday else "fetch_failed")
+            return 0 if holiday else 1
+        write_state("partial" if len(rows) < len(ETFS) else "ok")
         return 0
 
     for r in triggered:
@@ -844,14 +894,15 @@ def main(mode, target_date=None):
     if dry:
         return 0
 
-    push_feishu(text, "\n\n".join(md_alerts),
-                "ETF尾盘放量预警 %s" % today)
+    pushed = push_feishu(text, "\n\n".join(md_alerts),
+                         "ETF尾盘放量预警 %s" % today)
+    if not pushed:
+        write_state("push_failed", len(triggered), False)
+        return 1
 
-    if mode == "cloud":
-        write_json(LAST_RUN_FILE, {
-            "date": today, "status": "ok", "alerts": len(triggered),
-            "pushed": True, "mode": "cloud", "ts": cn_now().isoformat()})
-    elif mode == "fallback":
+    write_state("partial" if len(rows) < len(ETFS) else "ok",
+                len(triggered), True)
+    if mode == "fallback":
         commit_local_marker({
             "date": today, "pushed": True, "alerts": len(triggered),
             "ts": cn_now().isoformat()})
