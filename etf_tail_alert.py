@@ -419,9 +419,16 @@ def share_text(row, prev):
     delta = (row["shares"] - prev_shares) / 1e8
     pct = delta / (prev_shares / 1e8) * 100 if prev_shares else 0.0
     price = row.get("price") or 0.0
-    amount_chg = delta * price
-    return ("份额确认：总份额 %.1f亿份%s，较%s净增 %+.1f亿份（%+.1f%%），约 %+.1f亿元"
-            % (total_yi, amount_txt, prev["date"], delta, pct, amount_chg))
+    amount_chg = abs(delta) * price
+    if abs(delta) < 0.05:
+        change_txt = "较%s持平" % prev["date"]
+    elif delta > 0:
+        change_txt = ("较%s增加 %.1f亿份（%+.1f%%），约 %.1f亿元"
+                      % (prev["date"], delta, pct, amount_chg))
+    else:
+        change_txt = ("较%s减少 %.1f亿份（%+.1f%%），约 %.1f亿元"
+                      % (prev["date"], abs(delta), pct, amount_chg))
+    return "份额确认：总份额 %.1f亿份%s，%s" % (total_yi, amount_txt, change_txt)
 
 
 def build_line(row, prev, conclusion):
