@@ -856,6 +856,12 @@ def main(mode, target_date=None):
                     "pushed": False, "mode": "cloud", "ts": now.isoformat()})
             return 0
 
+    if mode == "cloud":
+        last = read_json(LAST_RUN_FILE)
+        if last.get("date") == today and last.get("pushed"):
+            print("[skip] 云端今日已推送，跳过本次补跑", file=sys.stderr)
+            return 0
+
     marker = read_json(LOCAL_PUSH_FILE)
     local_pushed = marker.get("date") == today and marker.get("pushed")
 
