@@ -1,8 +1,10 @@
 {
   "date": "2026-12-08",
-  "status": "premature",
-  "alerts": 0,
-  "pushed": false,
+  "status": "ok",
+  "alerts": 3,
+  "pushed": true,
+  "rows": 11,
+  "missing": [],
   "mode": "cloud",
-  "ts": "2026-12-08T05:50:03.970599+08:00"
+  "ts": "2026-12-08T15:10:55.109693+08:00"
 }
