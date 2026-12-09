@@ -804,6 +804,31 @@ def resolve_target(now=None):
     return (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
 
+def resolve_target_for_fallback(now=None, tries=4, gap=20):
+    """15:11 线下兜底专用：优先把统计日锁定在「今天」。
+
+    云端 15:10 刚跑完，新浪/腾讯的当日 30 分钟 K 线偶有几十秒到几分钟的滞后。
+    这时 resolve_target() 会误判「今天还没收盘」而回退到上一个交易日，
+    线下就会拿着昨天的数据去补推（而云端写的是今天，两边日期对不上，
+    还会被判成 missing 触发补推）。
+    所以「今天是工作日且已过 15:05」时多等几轮，直到拿到今天的 K 线；
+    真拿不到（节假日）才接受回退结果。
+    """
+    now = now or cn_now()
+    today = now.strftime("%Y-%m-%d")
+    expect_today = now.weekday() < 5 and is_closed(now)
+    target = today
+    for i in range(max(1, tries)):
+        target = resolve_target(now)
+        if target == today or not expect_today:
+            return target
+        if i < tries - 1:
+            print("[guard] 当日K线尚未更新（解析为 %s），%ds 后重试 %d/%d"
+                  % (target, gap, i + 1, tries - 1), file=sys.stderr)
+            time.sleep(gap)
+    return target
+
+
 def read_json(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -1066,7 +1091,13 @@ def main(mode, target_date=None):
     now = cn_now()
     if target_date is not None:
         today = target_date
-    elif mode in ("cloud", "fallback"):
+    elif mode == "fallback":
+        # 线下兜底比云端晚 1 分钟，必须防「当日K线还没出」把自己回退到昨天
+        today = resolve_target_for_fallback(now)
+        if today != now.strftime("%Y-%m-%d"):
+            print("[guard] 本次运行回补交易日 %s（当前 %s）"
+                  % (today, now.strftime("%Y-%m-%d %H:%M")), file=sys.stderr)
+    elif mode == "cloud":
         # 不再因为「未到 15:05」直接放弃，而是回补最近已收盘交易日
         today = resolve_target(now)
         if today != now.strftime("%Y-%m-%d"):

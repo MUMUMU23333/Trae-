@@ -27,6 +27,10 @@ REAL_TODAY = m.resolve_target()
 PREV = "2026-12-01"
 print("resolved target date = %s\n" % REAL_TODAY)
 
+# 测试里把「等当日K线」的那层换成直接返回，避免在工作日 15:05 之后
+# 每个 case 都白等 tries*gap 秒
+m.resolve_target_for_fallback = lambda now=None: REAL_TODAY
+
 
 def case(name, marker_date, marker_pushed, remote, expect_rc):
     global fail
