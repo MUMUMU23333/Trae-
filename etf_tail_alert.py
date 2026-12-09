@@ -818,15 +818,56 @@ def write_json(path, obj):
         json.dump(obj, f, ensure_ascii=False, indent=2)
 
 
-def fetch_remote_last_run():
+def _fetch_remote_via_api():
+    """走 GitHub API 取 state/last_run.json（绕过 CDN，实时）。
+
+    优先用已登录的 gh CLI（认证额度 5000/h），没有再用匿名 contents API。
+    """
     try:
-        url = RAW_BASE + "/state/last_run.json?t=%d" % int(time.time())
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        got = subprocess.run(
+            ["gh", "api", "/repos/%s/contents/state/last_run.json" % REPO_SLUG],
+            capture_output=True, text=True, timeout=20)
+        if got.returncode == 0:
+            content = json.loads(got.stdout).get("content") or ""
+            if content:
+                return json.loads(base64.b64decode(content).decode("utf-8"))
+    except Exception:
+        pass
+    try:
+        api = ("https://api.github.com/repos/%s/contents/state/last_run.json"
+               "?t=%d" % (REPO_SLUG, int(time.time())))
+        resp = requests.get(api, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/vnd.github+json"}, timeout=10)
         if resp.status_code == 200:
-            return resp.json()
+            content = resp.json().get("content") or ""
+            if content:
+                return json.loads(base64.b64decode(content).decode("utf-8"))
     except Exception:
         pass
     return {}
+
+
+def fetch_remote_last_run(authoritative=False):
+    """读取云端 state/last_run.json。
+
+    raw.githubusercontent.com 有 CDN 缓存（分钟级）。轮询期间用 raw 成本低，
+    但如果只看 raw，刚跑完的云端状态可能还是几分钟前的旧值，
+    会把「云端已推送」误判成「没推」而重复推送。
+    因此在真正决定补推之前，用 authoritative=True 再走一次 GitHub API 取实时内容。
+    """
+    if not authoritative:
+        try:
+            url = RAW_BASE + "/state/last_run.json?t=%d" % int(time.time())
+            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                                timeout=10)
+            if resp.status_code == 200:
+                obj = resp.json()
+                if obj:
+                    return obj
+        except Exception:
+            pass
+    return _fetch_remote_via_api()
 
 
 def commit_local_marker(obj):
@@ -969,18 +1010,56 @@ def build_group_rows(rows, prev_map):
     return out
 
 
-def remote_done_today(remote, today):
-    """云端当天已完成且推送过，或收盘后状态 ok，才允许本地跳过。"""
-    if remote.get("date") != today:
-        return False
-    if remote.get("pushed"):
-        return True
-    ts = remote.get("ts") or ""
-    try:
-        dt = datetime.datetime.fromisoformat(ts)
-    except Exception:
-        return False
-    return remote.get("status") == "ok" and dt.hour >= 15
+def wait_for_cloud(today, wait_sec=None, poll_sec=15):
+    """线下兜底：先等云端给出当日结论，再决定要不要补推。
+
+    只有「云端确实推送了」或「云端跑完且判定当日无信号」才静默；
+    云端抓取失败 / 推送失败 / 压根没跑（cron-job.org 挂了、仓库积压）
+    才由线下补推。等待是有上限的，避免云端彻底失联时永远不推。
+
+    返回 (verdict, remote)：
+      pushed  —— 云端已推送，线下静默
+      ok      —— 云端跑完，判定当日无预警信号，线下静默
+      no_data —— 云端判定休市/无当日数据，线下静默
+      failed  —— 云端跑过但失败（fetch_failed / push_failed），线下补推
+      missing —— 等到上限仍没有当日记录，线下补推
+    """
+    if wait_sec is None:
+        try:
+            wait_sec = int(os.environ.get("ETF_WAIT_CLOUD_SEC", "900"))
+        except Exception:
+            wait_sec = 900
+    silent = ("ok", "no_data", "skipped_local")
+    deadline = time.time() + max(0, wait_sec)
+    last = {}
+    while True:
+        remote = fetch_remote_last_run()
+        if remote:
+            last = remote
+        if remote.get("date") == today:
+            if remote.get("pushed"):
+                return "pushed", remote
+            status = remote.get("status") or ""
+            if status in silent:
+                return "ok", remote
+            if status in ("fetch_failed", "push_failed"):
+                return "failed", remote
+            # partial / 其它中间态：继续等云端写完结论
+        if time.time() >= deadline:
+            break
+        time.sleep(min(poll_sec, max(0.5, deadline - time.time())))
+    # 决定补推之前，再取一次实时状态，避免被 raw 的 CDN 缓存骗成重复推送
+    fresh = fetch_remote_last_run(authoritative=True)
+    if fresh:
+        last = fresh
+    if last.get("date") == today:
+        if last.get("pushed"):
+            return "pushed", last
+        if last.get("status") in silent:
+            return "ok", last
+        if last.get("status") in ("fetch_failed", "push_failed"):
+            return "failed", last
+    return "missing", last
 
 
 def main(mode, target_date=None):
@@ -1016,10 +1095,16 @@ def main(mode, target_date=None):
         return 0
     if mode == "fallback":
         if local_pushed:
+            print("[fallback] 本地 %s 已推送过，静默" % today, file=sys.stderr)
             return 0
-        remote = fetch_remote_last_run()
-        if remote_done_today(remote, today):
+        verdict, remote = wait_for_cloud(today)
+        print("[fallback] 云端结论=%s（date=%s status=%s pushed=%s ts=%s）"
+              % (verdict, remote.get("date"), remote.get("status"),
+                 remote.get("pushed"), remote.get("ts")), file=sys.stderr)
+        if verdict in ("pushed", "ok"):
             return 0
+        print("[fallback] 云端未完成推送（%s），由线下补推 %s"
+              % (verdict, today), file=sys.stderr)
 
     prev_map = load_prev_snapshots(today)
     rows = []
