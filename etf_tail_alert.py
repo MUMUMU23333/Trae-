@@ -4,10 +4,15 @@
 规则：
   - 尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量
   - 触发条件：尾盘占比 > 预警线（常态期 P90）
-  - 触发时输出：ETF、较常态中位放量幅度、当日及尾盘涨跌、单日份额确认
+  - 触发时输出：ETF、较常态中位放量幅度、当日及尾盘涨跌、单日份额确认、
+                收盘盘口买5/卖5 深度对比
   - 未触发：不输出、不推送
 份额说明：使用东方财富行情里的总份额字段（f84，单位为份），并保存每日快照；
          单日净增 = 当日快照 - 上一记录快照，对应最新披露口径（通常为 T-1）。
+盘口说明：腾讯行情五档快照（收盘后为最后成交时刻的挂单快照），
+         买5/卖5 ≥ BOOK_HIT_RATIO 视为买盘深度显著占优。
+时间说明：GitHub Actions 的 schedule 常有 8~13 小时延迟，跑到时已是次日凌晨。
+         旧版用 hour<15 直接跳过导致整天漏推，现改为自动回补最近已收盘交易日。
 可选：设置环境变量 FEISHU_WEBHOOK（及 FEISHU_SECRET）后，触发时推送到飞书群机器人。
 """
 import argparse
@@ -39,6 +44,10 @@ ETFS = [
     ("588000", "1.588000", "科创50ETF华夏", 11.23, 18.21, 3.31),
     ("588080", "1.588080", "科创50ETF易方达", 10.53, 18.01, 2.48),
     ("159915", "0.159915", "创业板ETF易方达", 9.95, 18.17, 2.72),
+    # 大金融三只：2026-07-23 ~ 2026-09-30 共 49 个交易日，5min 取近 21 日
+    ("512880", "1.512880", "证券ETF国泰", 14.40, 18.56, 3.67),
+    ("512800", "1.512800", "银行ETF华宝", 13.43, 18.56, 3.52),
+    ("510230", "1.510230", "金融ETF国泰", 9.41, 16.87, 1.08),
 ]
 
 # 同指数合并统计，阈值同样按常态期校准
@@ -56,6 +65,8 @@ GROUPS = [
      "median": 11.02, "p90": 17.76, "p90_5": 3.09},
     {"name": "创业板", "codes": ["159915"],
      "median": 9.95, "p90": 18.17, "p90_5": 2.72},
+    {"name": "大金融", "codes": ["512880", "512800", "510230"],
+     "median": 13.89, "p90": 17.63, "p90_5": 3.28},
 ]
 
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -225,6 +236,40 @@ def fetch_share(secid, code):
     return price, None, premium
 
 
+def fetch_book(secid):
+    """腾讯行情五档快照，返回买5/卖5 合计挂单量（手）与比值。
+
+    收盘后取到的是最后成交时刻的挂单快照，用于判断收盘时买盘/卖盘深度。
+    """
+    try:
+        resp = SESSION.get(TENCENT_QUOTE_URL % market_symbol(secid), timeout=8)
+        resp.encoding = "gbk"
+        parts = resp.text.split('"')[1].split("~")
+        buy5 = 0.0
+        sell5 = 0.0
+        for i in (10, 12, 14, 16, 18):
+            try:
+                buy5 += float(parts[i])
+            except Exception:
+                pass
+        for i in (20, 22, 24, 26, 28):
+            try:
+                sell5 += float(parts[i])
+            except Exception:
+                pass
+        if buy5 <= 0 and sell5 <= 0:
+            return None
+        ratio = buy5 / sell5 if sell5 > 0 else None
+        return {
+            "buy5": buy5,
+            "sell5": sell5,
+            "ratio": ratio,
+            "hit": ratio is not None and ratio >= BOOK_HIT_RATIO,
+        }
+    except Exception:
+        return None
+
+
 def load_prev_snapshots(today):
     prev = {}
     if not os.path.exists(SNAP_FILE):
@@ -261,6 +306,8 @@ def save_snapshots(today, records):
 
 CUM_BASE_DATE = "2026-09-30"
 FLOW_ALERT_YI = 10.0  # 一级申赎金额达到 10 亿元才提示
+BOOK_HIT_RATIO = 1.5  # 收盘买5/卖5 挂单量比 ≥ 此值视为买盘深度显著占优
+TRADING_LOOKBACK_DAYS = 10  # 回补最近交易日时向前探测的天数上限
 # 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
 BASE_SHARES = {
     "510300": 24119741093,
@@ -314,6 +361,7 @@ def analyze(etf, today):
             tail_chg = (close - b["close"]) / b["close"] * 100
 
     price, shares, premium = fetch_share(secid, code)
+    book = fetch_book(secid)
 
     ratio5 = None
     total5 = 0.0
@@ -357,6 +405,7 @@ def analyze(etf, today):
         "price": price,
         "shares": shares,
         "premium": premium,
+        "book": book,
         "triggered": hit30 or hit5,
     }
     return row, "ok"
@@ -409,6 +458,18 @@ def infer_conclusion(row, group_count, delta):
         score += 1
     if group_count >= 2:
         score += 1
+    book = row.get("book") or {}
+    book_ratio = book.get("ratio")
+    if book_ratio is not None:
+        # 收盘盘口买5/卖5 深度与尾盘方向一致时加权，反向时扣分
+        if "买" in action and book_ratio >= BOOK_HIT_RATIO:
+            score += 1
+        elif "卖" in action and book_ratio <= 1.0 / BOOK_HIT_RATIO:
+            score += 1
+        elif "买" in action and book_ratio <= 1.0 / BOOK_HIT_RATIO:
+            score -= 1
+        elif "卖" in action and book_ratio >= BOOK_HIT_RATIO:
+            score -= 1
     if delta is not None:
         if "买入" in action and delta > 0:
             score += 1
@@ -493,6 +554,20 @@ def primary_flow_text(row, prev):
     return ""
 
 
+def book_text(row):
+    """收盘盘口买5/卖5 深度对比。"""
+    book = row.get("book")
+    if not book:
+        return ""
+    ratio = book.get("ratio")
+    if ratio is None:
+        return "盘口深度：卖5 挂单为空（买5 %.0f手）" % book["buy5"]
+    tag = "买盘深度显著占优" if book.get("hit") else (
+        "卖盘深度占优" if ratio <= 1.0 / BOOK_HIT_RATIO else "买卖深度中性")
+    return ("盘口深度：收盘买5 %.0f手 / 卖5 %.0f手，比值 %.2f（%s）"
+            % (book["buy5"], book["sell5"], ratio, tag))
+
+
 def cumulative_text(row):
     """本轮累计：与 2026-09-30 的份额对比。"""
     base = row.get("base_shares") or 0
@@ -531,6 +606,9 @@ def build_line(row, prev, conclusion):
     if row.get("missing"):
         lines.append("  数据缺失：%s（按其余成员合并计算）"
                      % "/".join(row["missing"]))
+    bt = book_text(row)
+    if bt:
+        lines.append("  " + bt)
 
     return (
         "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
@@ -563,6 +641,16 @@ def build_md_line(row, prev, conclusion):
     if row.get("missing"):
         lines.append("数据缺失：%s（按其余成员合并计算）"
                      % "/".join(row["missing"]))
+    book = row.get("book")
+    if book:
+        br = book.get("ratio")
+        if br is None:
+            lines.append("盘口深度：卖5 挂单为空（买5 %.0f手）" % book["buy5"])
+        else:
+            tag = ("买盘深度**显著占优**" if book.get("hit") else
+                   ("卖盘深度占优" if br <= 1.0 / BOOK_HIT_RATIO else "买卖深度中性"))
+            lines.append("盘口深度：收盘买5 %.0f手 / 卖5 %.0f手，比值 **%.2f**（%s）"
+                         % (book["buy5"], book["sell5"], br, tag))
 
     return (
         "**%s %s**\n%s\n当日 %s%s → **%s**\n%s"
@@ -677,6 +765,43 @@ def cn_now():
 
 def cn_today():
     return cn_now().strftime("%Y-%m-%d")
+
+
+def is_closed(now=None):
+    """当天是否已收盘（15:05 之后）。"""
+    now = now or cn_now()
+    return now.hour > 15 or (now.hour == 15 and now.minute >= 5)
+
+
+def resolve_target(now=None):
+    """最近一个已收盘交易日。
+
+    GitHub Actions 的 schedule 经常延迟 8~13 小时，跑到时已经是次日凌晨。
+    旧版用「当前时间未到 15:05 就跳过」，延迟到达的批次会被整天跳过，造成漏推。
+    这里改为始终回补最近一个已收盘交易日，延迟多久都能补上。
+    """
+    now = now or cn_now()
+    today = now.strftime("%Y-%m-%d")
+    closed_today = is_closed(now)
+    try:
+        bars = fetch_30min("1.510300")
+        dates = sorted({b["dt"][:10] for b in bars})
+        if dates:
+            last = dates[-1]
+            if last < today:
+                return last
+            if closed_today:
+                return last
+            if len(dates) >= 2:
+                return dates[-2]
+    except Exception:
+        pass
+    d = now if closed_today else now - datetime.timedelta(days=1)
+    for _ in range(TRADING_LOOKBACK_DAYS):
+        if d.weekday() < 5:
+            return d.strftime("%Y-%m-%d")
+        d -= datetime.timedelta(days=1)
+    return (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
 
 def read_json(path):
@@ -795,6 +920,20 @@ def build_group_rows(rows, prev_map):
                 "hit5": m["hit5"],
             })
 
+        # 组级盘口：各成员买5/卖5 挂单量直接相加
+        book_members = [m["book"] for m in members if m.get("book")]
+        book = None
+        if book_members:
+            buy5 = sum(b["buy5"] for b in book_members)
+            sell5 = sum(b["sell5"] for b in book_members)
+            ratio_book = (buy5 / sell5) if sell5 > 0 else None
+            book = {
+                "buy5": buy5,
+                "sell5": sell5,
+                "ratio": ratio_book,
+                "hit": ratio_book is not None and ratio_book >= BOOK_HIT_RATIO,
+            }
+
         row = {
             "code": g["name"],
             "name": "（%s）" % "/".join(g["codes"]),
@@ -822,6 +961,7 @@ def build_group_rows(rows, prev_map):
             "member_hits": len(member_triggers),
             "member_triggers": member_triggers,
             "missing": missing,
+            "book": book,
         }
         row["triggered"] = row["hit30"] or row["hit5"]
         row["prev"] = prev_group
@@ -844,22 +984,22 @@ def remote_done_today(remote, today):
 
 
 def main(mode, target_date=None):
-    today = target_date or cn_today()
-
-    if target_date is None and mode in ("cloud", "fallback"):
-        now = cn_now()
-        if now.hour < 15 or (now.hour == 15 and now.minute < 5):
-            print("[guard] 未到收盘，跳过本次运行", file=sys.stderr)
-            if mode == "cloud":
-                write_json(LAST_RUN_FILE, {
-                    "date": today, "status": "premature", "alerts": 0,
-                    "pushed": False, "mode": "cloud", "ts": now.isoformat()})
-            return 0
+    now = cn_now()
+    if target_date is not None:
+        today = target_date
+    elif mode in ("cloud", "fallback"):
+        # 不再因为「未到 15:05」直接放弃，而是回补最近已收盘交易日
+        today = resolve_target(now)
+        if today != now.strftime("%Y-%m-%d"):
+            print("[guard] 本次运行回补交易日 %s（当前 %s）"
+                  % (today, now.strftime("%Y-%m-%d %H:%M")), file=sys.stderr)
+    else:
+        today = cn_today()
 
     if mode == "cloud":
         last = read_json(LAST_RUN_FILE)
         if last.get("date") == today and last.get("pushed"):
-            print("[skip] 云端今日已推送，跳过本次补跑", file=sys.stderr)
+            print("[skip] 云端 %s 已推送，跳过本次补跑" % today, file=sys.stderr)
             return 0
 
     marker = read_json(LOCAL_PUSH_FILE)
