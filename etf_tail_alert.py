@@ -1,23 +1,27 @@
 # -*- coding: utf-8 -*-
 """ETF 尾盘30分钟放量预警（收盘后运行）
 
-规则（三路并联，任一成立即触发）：
+规则（四路并联，任一成立即触发）：
   1) 尾盘突袭：尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量 > 滚动 P90
   2) 全天放量：当日全天量 >= 自身中位量 * FULLDAY_MULT，且尾盘占比不弱于自身中位
      （捕捉「全天均匀建仓」——国家队最典型的手法，旧版尾盘占比口径会因分母
       同步放大而失明，2026-12-09 的 588080 就是这样被漏掉的）
-  3) 一级申赎：单日净申购/赎回金额 >= FLOW_TRIGGER_YI 亿元
-     （真金白银证据，不受折溢价影响；旧版要求溢价>=0.1% 才提示，导致
-      折价状态下的 147 亿申购被整段吞掉）
-  - P90 改为滚动 ROLL_DAYS 个交易日自动重算，不再写死常态期常量
-  - 触发时输出：ETF、三重口径各自的指标、单日份额确认、收盘盘口买5/卖5 深度
+  3) 一级申赎：|单日份额变动| / 前一日份额 >= 该 ETF 自身 180 日 P90
+     （按「变动比例」而非绝对金额，510230 的 6 亿与 510300 的 2400 亿同一把尺；
+      旧版用绝对金额 + 溢价门槛，既不公平又会在折价时整段丢失信号）
+  4) 最后5分钟占比 > 滚动 P90（原口径保留）
+  - 所有阈值按 ROLL_DAYS=180 个交易日滚动重算，不再写死常态期常量
+  - 触发时输出：ETF、成立的通路、当日/尾盘涨跌、盘口深度、单日份额变动
   - 未触发：不输出、不推送
-份额说明：使用东方财富行情里的总份额字段（f84，单位为份），并保存每日快照；
-         单日净增 = 当日快照 - 上一记录快照，对应最新披露口径（通常为 T-1）。
+份额说明：一律以东财官方日度份额（RPT_FUND_ETF_SHARECHANGE）为准。
+          行情 f84 收盘后并不立即刷新（实测 510300 于 12-08 读到的仍是
+          12-03 的份额），拿它与旧快照相减会凭空造出巨额申赎。
 盘口说明：腾讯行情五档快照（收盘后为最后成交时刻的挂单快照），
-         买5/卖5 ≥ BOOK_HIT_RATIO 视为买盘深度显著占优。
+          买5/卖5 ≥ BOOK_HIT_RATIO 视为买盘深度显著占优。
+颜色说明：飞书卡片里净申购用红色加粗、净赎回用绿色加粗（A股红涨绿跌），
+          标题在申赎比例超过 FLOW_ALERT_PCT 时整体染色，便于一眼识别方向。
 时间说明：GitHub Actions 的 schedule 常有 8~13 小时延迟，跑到时已是次日凌晨。
-         旧版用 hour<15 直接跳过导致整天漏推，现改为自动回补最近已收盘交易日。
+          旧版用 hour<15 直接跳过导致整天漏推，现改为自动回补最近已收盘交易日。
 可选：设置环境变量 FEISHU_WEBHOOK（及 FEISHU_SECRET）后，触发时推送到飞书群机器人。
 """
 import argparse
@@ -36,47 +40,58 @@ from collections import Counter
 
 import requests
 
-# code, secid, name, 单只30分钟中位, 单只30分钟P90, 单只5分钟P90
-# 阈值统一按常态期 2026-07-23 ~ 2026-09-30 校准
+# code, secid, name, 30分钟中位(%), 30分钟P90(%), 5分钟P90(%),
+#       申赎比例中位(%), 申赎比例P90(%)
+# 阈值统一按最近 180 个交易日标定；运行时还会用滚动窗口重算，
+# 这里的常量仅作历史不足时的兜底。
 ETFS = [
-    ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.56, 26.25, 4.77),
-    ("510310", "1.510310", "沪深300ETF易方达", 16.75, 36.96, 4.01),
-    ("510330", "1.510330", "沪深300ETF华夏", 14.40, 33.29, 3.98),
-    ("159919", "0.159919", "沪深300ETF嘉实", 17.28, 26.39, 2.57),
-    ("510050", "1.510050", "上证50ETF华夏", 16.01, 25.09, 5.73),
-    ("510500", "1.510500", "中证500ETF南方", 17.02, 34.57, 6.27),
-    ("512100", "1.512100", "中证1000ETF南方", 14.89, 23.35, 4.64),
-    ("159845", "0.159845", "中证1000ETF华夏", 11.30, 22.52, 2.08),
-    ("588000", "1.588000", "科创50ETF华夏", 11.23, 18.21, 3.31),
-    ("588080", "1.588080", "科创50ETF易方达", 10.53, 18.01, 2.48),
-    ("159915", "0.159915", "创业板ETF易方达", 9.95, 18.17, 2.72),
-    # 大金融三只：2026-07-23 ~ 2026-09-30 共 49 个交易日，5min 取近 21 日
-    ("512880", "1.512880", "证券ETF国泰", 14.40, 18.56, 3.67),
-    ("512800", "1.512800", "银行ETF华宝", 13.43, 18.56, 3.52),
-    ("510230", "1.510230", "金融ETF国泰", 9.41, 16.87, 1.08),
+    ("510300", "1.510300", "沪深300ETF华泰柏瑞", 16.09, 35.32, 4.77, 1.02, 4.19),
+    ("510310", "1.510310", "沪深300ETF易方达", 15.57, 34.62, 4.01, 0.55, 4.06),
+    ("510330", "1.510330", "沪深300ETF华夏", 15.14, 35.20, 3.98, 0.37, 3.08),
+    ("159919", "0.159919", "沪深300ETF嘉实", 14.66, 29.11, 2.57, 0.65, 3.88),
+    ("510050", "1.510050", "上证50ETF华夏", 16.29, 30.92, 5.73, 2.01, 6.39),
+    ("510500", "1.510500", "中证500ETF南方", 15.03, 26.25, 6.27, 2.09, 7.31),
+    ("512100", "1.512100", "中证1000ETF南方", 15.82, 27.27, 4.64, 3.17, 15.18),
+    ("159845", "0.159845", "中证1000ETF华夏", 10.86, 19.18, 2.08, 5.75, 19.49),
+    ("588000", "1.588000", "科创50ETF华夏", 11.27, 18.40, 3.31, 1.19, 3.90),
+    ("588080", "1.588080", "科创50ETF易方达", 10.36, 18.11, 2.48, 0.83, 2.30),
+    ("159915", "0.159915", "创业板ETF易方达", 10.77, 16.94, 2.72, 1.43, 4.58),
+    # 大金融三只（原策略缺口，从 game 版移植标的）
+    ("512880", "1.512880", "证券ETF国泰", 13.07, 18.49, 3.67, 0.41, 1.28),
+    ("512800", "1.512800", "银行ETF华宝", 14.96, 23.01, 3.52, 0.76, 3.40),
+    ("510230", "1.510230", "金融ETF国泰", 8.70, 21.61, 1.08, 1.07, 4.42),
 ]
 
-# 同指数合并统计，阈值同样按常态期校准
+# 同指数合并统计，阈值同样按 180 个交易日标定
 GROUPS = [
     {"name": "沪深300",
      "codes": ["510300", "510310", "510330", "159919"],
-     "median": 16.99, "p90": 26.22, "p90_5": 4.10},
+     "median": 16.16, "p90": 44.04, "p90_5": 4.10,
+     "flow_median": 0.73, "flow_p90": 4.57},
     {"name": "上证50", "codes": ["510050"],
-     "median": 16.01, "p90": 25.09, "p90_5": 5.73},
+     "median": 16.29, "p90": 30.92, "p90_5": 5.73,
+     "flow_median": 2.01, "flow_p90": 6.39},
     {"name": "中证500", "codes": ["510500"],
-     "median": 17.02, "p90": 34.57, "p90_5": 6.27},
+     "median": 15.03, "p90": 26.25, "p90_5": 6.27,
+     "flow_median": 2.09, "flow_p90": 7.31},
     {"name": "中证1000", "codes": ["512100", "159845"],
-     "median": 14.01, "p90": 21.79, "p90_5": 3.75},
+     "median": 13.93, "p90": 23.54, "p90_5": 3.75,
+     "flow_median": 3.75, "flow_p90": 15.87},
     {"name": "科创50", "codes": ["588000", "588080"],
-     "median": 11.02, "p90": 17.76, "p90_5": 3.09},
+     "median": 11.21, "p90": 18.91, "p90_5": 3.09,
+     "flow_median": 1.13, "flow_p90": 3.36},
     {"name": "创业板", "codes": ["159915"],
-     "median": 9.95, "p90": 18.17, "p90_5": 2.72},
+     "median": 10.77, "p90": 16.94, "p90_5": 2.72,
+     "flow_median": 1.43, "flow_p90": 4.58},
     {"name": "大金融", "codes": ["512880", "512800", "510230"],
-     "median": 13.89, "p90": 17.63, "p90_5": 3.28},
+     "median": 13.95, "p90": 18.88, "p90_5": 3.28,
+     "flow_median": 0.39, "flow_p90": 1.20},
 ]
 
 KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
+SHARE_HIST_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+SHARE_HIST_REPORT = "RPT_FUND_ETF_SHARECHANGE"
 SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 TENCENT_KLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q=%s"
@@ -135,16 +150,21 @@ def fetch_tencent_bars(secid, minutes):
     """腾讯财经分钟 K 线，作为新浪/东财之外的第三路数据源。"""
     sym = market_symbol(secid)
     period = "m%d" % minutes
+    # 腾讯单次上限约 800 根（100 个交易日）；再多会被截断回 320，故不贪多
+    cnt = 800 if minutes == 30 else 320
     data = request_json(TENCENT_KLINE_URL, {
-        "param": "%s,%s,,320" % (sym, period)}, retries=2)
+        "param": "%s,%s,,%d" % (sym, period, cnt)}, retries=2)
     block = ((data.get("data") or {}).get(sym) or {})
     return parse_tencent_bars(block, period)
 
 
 def fetch_sina_bars(secid, minutes):
+    # 30 分钟线要覆盖 180 个交易日 + 当日缓冲：每日 8 根 → 约 1500 根。
+    # 旧版只取 200 根（25 个交易日），标定窗口因此被迫缩到 25 天。
+    datalen = "1500" if minutes == 30 else "300"
     data = request_json(SINA_KLINE_URL, {
         "symbol": market_symbol(secid), "scale": str(minutes),
-        "ma": "no", "datalen": "200" if minutes == 30 else "300"}, retries=2)
+        "ma": "no", "datalen": datalen}, retries=2)
     bars = []
     for item in data or []:
         bars.append({
@@ -242,6 +262,82 @@ def fetch_share(secid, code):
     return price, None, premium
 
 
+def fetch_share_hist(code, pages=1):
+    """东财官方日度份额历史（RPT_FUND_ETF_SHARECHANGE）。
+
+    这是权威口径：行情 f84 在收盘后并不立即更新，实测 510300 于 12-08
+    读到的仍是 12-03 的份额，拿它跟上一份快照相减会算出完全不存在的
+    「147 亿申购」。官方日度数据与 f84 在 T 日一致，且能回溯半年以上。
+
+    返回 [(date, shares_in_share, price_ignored)]，按日期升序。
+    """
+    out = {}
+    for page in range(1, pages + 1):
+        try:
+            resp = SESSION.get(SHARE_HIST_URL, params={
+                "reportName": SHARE_HIST_REPORT,
+                "columns": "SECURITY_CODE,CHANGE_DATE,TOTAL_SHARE",
+                "filter": '(SECURITY_CODE="%s")' % code,
+                "pageNumber": str(page), "pageSize": "260",
+                "sortColumns": "CHANGE_DATE", "sortTypes": "-1",
+                "source": "WEB", "client": "WEB",
+            }, timeout=20)
+            data = ((resp.json().get("result") or {}).get("data") or [])
+        except Exception as exc:
+            print("[share_hist] %s page%d 失败: %s" % (code, page, exc),
+                  file=sys.stderr)
+            continue
+        for d in data:
+            day = (d.get("CHANGE_DATE") or "")[:10]
+            tot = d.get("TOTAL_SHARE")
+            if day and tot:
+                try:
+                    # TOTAL_SHARE 单位为「万份」
+                    out[day] = float(tot) * 1e4
+                except Exception:
+                    continue
+        if len(data) < 260:
+            break
+    return sorted(out.items())
+
+
+def flow_calib(hist, today, fallback):
+    """用官方份额历史的最近 ROLL_DAYS 天，标定申赎比例的中位与 P90。
+
+    比例 = |当日份额 - 前一日份额| / 前一日份额 * 100，天然与规模无关，
+    比绝对金额公平得多：510230 规模 6 亿、510300 规模 2400 亿，
+    同样的 1% 才是同一量级的信号。
+    """
+    days = [d for d, _ in hist]
+    seq = dict(hist)
+    ratios = []
+    for i, d in enumerate(days):
+        if d >= today:
+            break
+        if i == 0:
+            continue
+        prev = seq.get(days[i - 1])
+        cur = seq.get(d)
+        if not prev or not cur or prev <= 0:
+            continue
+        ratios.append(abs(cur - prev) / prev * 100)
+    ratios = ratios[-ROLL_DAYS:]
+    if len(ratios) < ROLL_MIN_DAYS:
+        return fallback[0], fallback[1], len(ratios)
+    return statistics.median(ratios), percentile(ratios, 0.9), len(ratios)
+
+
+def share_at(hist, day):
+    """取指定交易日的官方份额；当天缺失时回退到最近一个不晚于 day 的记录。"""
+    best = None
+    for d, s in hist:
+        if d <= day:
+            best = (d, s)
+        else:
+            break
+    return best
+
+
 def fetch_book(secid):
     """腾讯行情五档快照，返回买5/卖5 合计挂单量（手）与比值。
 
@@ -311,12 +407,12 @@ def save_snapshots(today, records):
 
 
 CUM_BASE_DATE = "2026-09-30"
-FLOW_ALERT_YI = 10.0  # 一级申赎金额达到 10 亿元才在正文里「提及」
-FLOW_TRIGGER_YI = 50.0  # 一级申赎金额达到 50 亿元直接算触发（独立于尾盘占比）
+FLOW_ALERT_PCT = 2.0  # 申赎比例达到 2% 才在正文里「提及」（与自身规模挂钩，绝对金额不再作门槛）
+FLOW_TRIGGER_MULT = 1.0  # 申赎比例 >= 自身 180 日 P90 * 此倍数，即视为触发
 BOOK_HIT_RATIO = 1.5  # 收盘买5/卖5 挂单量比 ≥ 此值视为买盘深度显著占优
 FULLDAY_MULT = 2.5  # 全天成交量 >= 自身中位 * 此倍数，视为全天放量
-ROLL_DAYS = 60  # 滚动标定窗口（交易日）；实际可用历史不足时按实际天数计算
-ROLL_MIN_DAYS = 15  # 滚动标定最少样本天数，不足则退回 config 写死的值
+ROLL_DAYS = 180  # 滚动标定窗口（交易日），与 180 日标定口径一致
+ROLL_MIN_DAYS = 30  # 滚动标定最少样本天数，不足则退回常量兜底值
 TRADING_LOOKBACK_DAYS = 10  # 回补最近交易日时向前探测的天数上限
 # 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
 BASE_SHARES = {
@@ -372,7 +468,7 @@ def rolling_calib(days, today, fallback):
 
 
 def analyze(etf, today):
-    code, secid, name, median, p90, p90_5 = etf
+    code, secid, name, median, p90, p90_5, flow_med, flow_p90 = etf
     try:
         bars = fetch_30min(secid)
     except Exception as exc:
@@ -430,8 +526,31 @@ def analyze(etf, today):
         if b["dt"][11:16] == "14:30" and b["close"]:
             tail_chg = (close - b["close"]) / b["close"] * 100
 
-    price, shares, premium = fetch_share(secid, code)
+    price, live_shares, premium = fetch_share(secid, code)
     book = fetch_book(secid)
+
+    # 份额改用东财官方日度历史：行情 f84 收盘后不立即刷新，用它当「当日份额」
+    # 会跟滞后数日的旧快照相减，凭空造出巨额申赎（2026-12-09 的假 147 亿即如此）。
+    try:
+        hist = fetch_share_hist(code)
+    except Exception as exc:
+        print("[share_hist] %s 获取失败: %s" % (code, exc), file=sys.stderr)
+        hist = []
+    cur = share_at(hist, today)
+    shares = cur[1] if cur else live_shares
+    share_date = cur[0] if cur else None
+    prev_hist = None
+    if hist:
+        idx = [i for i, (d, _) in enumerate(hist) if d < (share_date or today)]
+        if idx:
+            prev_hist = hist[idx[-1]]
+    flow_med, flow_p90, flow_calib_days = flow_calib(
+        hist, today, (flow_med, flow_p90))
+    flow_pct = None
+    flow_prev_date = None
+    if prev_hist and prev_hist[1] > 0 and shares:
+        flow_pct = (shares - prev_hist[1]) / prev_hist[1] * 100
+        flow_prev_date = prev_hist[0]
 
     ratio5 = None
     total5 = 0.0
@@ -456,6 +575,9 @@ def analyze(etf, today):
     hit5 = ratio5 is not None and ratio5 > p90_5
     # 全天放量：量能倍数够大，且尾盘没有明显弱于常态（>中位）
     hit_full = full_mult >= FULLDAY_MULT and ratio > median
+    # 一级申赎：按「份额变动 / 自身规模」判定，彻底摆脱绝对金额与规模差异
+    flow_hit = (flow_pct is not None
+                and abs(flow_pct) >= flow_p90 * FLOW_TRIGGER_MULT)
 
     row = {
         "date": today,
@@ -481,36 +603,38 @@ def analyze(etf, today):
         "tail_chg": tail_chg,
         "price": price,
         "shares": shares,
+        "share_date": share_date,
+        "live_shares": live_shares,
+        "flow_pct": flow_pct,
+        "flow_median": flow_med,
+        "flow_p90": flow_p90,
+        "flow_calib_days": flow_calib_days,
+        "flow_prev_date": flow_prev_date,
+        "flow_hit": flow_hit,
         "premium": premium,
         "book": book,
-        "triggered": hit30 or hit5 or hit_full,
+        "triggered": hit30 or hit5 or hit_full or flow_hit,
     }
     return row, "ok"
 
 
 def apply_flow_trigger(rows, prev_map):
-    """把「一级净申赎金额」并入触发判定。
+    """兼容层：申赎判定已在 analyze() 内按官方份额历史完成。
 
-    份额变化要对比上一份快照，analyze() 阶段拿不到，故在 main 里补算。
-    金额 = |份额变化| * 价格，单位为元，换算成亿元。
+    保留此函数是为了不打断 main() 的调用顺序；它只补一个「金额」字段，
+    供正文与日志展示（金额 = 份额变动 * 价格），不再参与触发判定。
     """
     for r in rows:
-        prev = prev_map.get(r["code"])
         r["flow_amt_yi"] = None
-        r["flow_hit"] = False
-        if not prev or not r.get("shares"):
+        if r.get("shares") is None or r.get("price") is None:
             continue
-        try:
-            prev_shares = float(prev["shares"])
-        except Exception:
+        pct = r.get("flow_pct")
+        if pct is None:
             continue
-        delta = r["shares"] - prev_shares
-        amount_yi = abs(delta) / 1e8 * (r.get("price") or 0.0)
-        r["flow_amt_yi"] = amount_yi
-        r["flow_delta_yi"] = delta / 1e8
-        if amount_yi >= FLOW_TRIGGER_YI:
-            r["flow_hit"] = True
-            r["triggered"] = True
+        prev = r["shares"] / (1 + pct / 100.0) if pct > -100 else None
+        if prev:
+            r["flow_delta_yi"] = (r["shares"] - prev) / 1e8
+            r["flow_amt_yi"] = abs(r["shares"] - prev) / 1e8 * r["price"]
     return rows
 
 
@@ -591,99 +715,77 @@ def infer_conclusion(row, group_count, delta):
     return action, conf
 
 
-def share_text(row, prev):
-    if not row.get("shares"):
-        return "份额确认：数据获取失败"
-    total_yi = row["shares"] / 1e8
-    amount = row.get("amount")
-    if amount is None:
-        amount = row["shares"] * (row.get("price") or 0)
-    amount_txt = "（约 %.1f亿元）" % (amount / 1e8) if amount else ""
-    if not prev:
-        line = ("份额确认：总份额 %.1f亿份%s，首次记录，单日净增待次日确认"
-                % (total_yi, amount_txt))
-        cum = cumulative_text(row)
-        return line + ("\n" + cum if cum else "")
-    try:
-        prev_shares = float(prev["shares"])
-    except Exception:
-        line = ("份额确认：总份额 %.1f亿份%s（历史份额异常）"
-                % (total_yi, amount_txt))
-        cum = cumulative_text(row)
-        return line + ("\n" + cum if cum else "")
-    delta = (row["shares"] - prev_shares) / 1e8
-    pct = delta / (prev_shares / 1e8) * 100 if prev_shares else 0.0
-    price = row.get("price") or 0.0
-    amount_chg = abs(delta) * price
-    if abs(delta) < 0.05:
-        change_txt = "较%s持平" % prev["date"]
-    elif delta > 0:
-        change_txt = ("较%s增加 %.1f亿份（%+.1f%%），约 %.1f亿元"
-                      % (prev["date"], delta, pct, amount_chg))
-    else:
-        change_txt = ("较%s减少 %.1f亿份（%+.1f%%），约 %.1f亿元"
-                      % (prev["date"], abs(delta), pct, amount_chg))
-    line = "份额确认：总份额 %.1f亿份%s，%s" % (total_yi, amount_txt, change_txt)
-    parts = [line]
-    cum = cumulative_text(row)
-    if cum:
-        parts.append(cum)
-    flow = primary_flow_text(row, prev)
-    if flow:
-        parts.append(flow)
-    return "\n".join(parts)
+RED = '<font color="red">%s</font>'
+GREEN = '<font color="green">%s</font>'
 
 
-def primary_flow_text(row, prev):
-    """一级大额申购/赎回提示。
+def fmt_flow(row, md=True, force=False):
+    """申赎方向标签：净申购=红加粗，净赎回=绿加粗（A股习惯，红涨绿跌）。
 
-    旧版要求「溢价 >= 0.1%」才输出，导致 2026-12-09 折价状态下的
-    147 亿 / 80 亿申购被整段吞掉。现在折溢价只影响措辞标注，不拦截输出。
+    这是「国家队在场」最直接的证据：份额增加说明真金白银申购进来，
+    减少说明大额赎回。颜色让人一眼分辨方向，不必读数字。
+
+    染色条件（任一）：
+      - abs(变动比例) >= FLOW_ALERT_PCT（绝对幅度够大）
+      - 该标的 flow_hit 成立（超过自身 180 日 P90，统计意义上的异常）
+      - force=True（调用方已知这一行是异常标的）
+    阈值不满足时只输出文字不染色，否则天天 +0.01% 也标红，颜色就失效了。
     """
-    if not prev or not row.get("shares"):
+    pct = row.get("flow_pct")
+    if pct is None:
+        return None
+    up = pct > 0
+    body = "%s %+.2f%%" % ("申购" if up else "赎回", pct)
+    if not md:
+        return body
+    big = (abs(pct) >= FLOW_ALERT_PCT or row.get("flow_hit") or force)
+    if not big:
+        return body
+    return (RED if up else GREEN) % ("**%s**" % body)
+
+
+def flow_money_text(row):
+    """申赎对应的金额（亿元），仅作辅助，不参与判定。"""
+    amt = row.get("flow_amt_yi")
+    if amt is None:
         return ""
-    try:
-        prev_shares = float(prev["shares"])
-    except Exception:
-        return ""
-    delta_yi = (row["shares"] - prev_shares) / 1e8
-    price = row.get("price") or 0.0
-    amount = abs(delta_yi) * price
+    return "约%.0f亿" % amt
+
+
+def share_text(row, prev):
+    """单日份额确认：一行说清「总份额、变动比例、折溢价」。
+
+    金额已在 chips 里跟申赎标签一起给出，这里不重复，避免同一行出现两次「约46亿」。
+    """
+    if not row.get("shares"):
+        return "份额：数据获取失败"
+    total_yi = row["shares"] / 1e8
+    pct = row.get("flow_pct")
+    if pct is None:
+        return "份额：%.1f亿份" % total_yi
     prem = row.get("premium")
-    if amount < FLOW_ALERT_YI:
-        return ""
     if prem is None:
-        prem_txt = "折溢价未知"
+        prem_txt = ""
     elif prem >= 0.10:
-        prem_txt = "溢价%.2f%%" % prem
+        prem_txt = "，溢价%.2f%%" % prem
     elif prem <= -0.10:
-        prem_txt = "折价%.2f%%" % abs(prem)
+        prem_txt = "，折价%.2f%%" % abs(prem)
     else:
-        prem_txt = "折溢价%.2f%%（近平价）" % prem
-    trigger_txt = "【触发】" if amount >= FLOW_TRIGGER_YI else ""
-    if delta_yi > 0:
-        return ("一级大额申购%s：+%.1f亿份（约%.1f亿元），%s"
-                "（机构/做市为主，主体未确认）"
-                % (trigger_txt, delta_yi, amount, prem_txt))
-    if delta_yi < 0:
-        return ("一级净赎回%s：%.1f亿份（约%.1f亿元），%s"
-                "（机构/做市为主，主体未确认）"
-                % (trigger_txt, abs(delta_yi), amount, prem_txt))
-    return ""
+        prem_txt = "，近平价"
+    return "份额：%.1f亿份 %+.2f%%%s" % (total_yi, pct, prem_txt)
 
 
 def book_text(row):
-    """收盘盘口买5/卖5 深度对比。"""
+    """收盘盘口买5/卖5 深度对比（纯文本）。"""
     book = row.get("book")
     if not book:
         return ""
     ratio = book.get("ratio")
     if ratio is None:
-        return "盘口深度：卖5 挂单为空（买5 %.0f手）" % book["buy5"]
-    tag = "买盘深度显著占优" if book.get("hit") else (
-        "卖盘深度占优" if ratio <= 1.0 / BOOK_HIT_RATIO else "买卖深度中性")
-    return ("盘口深度：收盘买5 %.0f手 / 卖5 %.0f手，比值 %.2f（%s）"
-            % (book["buy5"], book["sell5"], ratio, tag))
+        return "盘口：卖5 挂单为空"
+    tag = "买盘占优" if book.get("hit") else (
+        "卖盘占优" if ratio <= 1.0 / BOOK_HIT_RATIO else "中性")
+    return "盘口 %.2f（%s）" % (ratio, tag)
 
 
 def cumulative_text(row):
@@ -693,110 +795,140 @@ def cumulative_text(row):
         return ""
     delta = (row["shares"] - base) / 1e8
     pct = delta / (base / 1e8) * 100
-    price = row.get("price") or 0.0
-    amount = abs(delta) * price
     if abs(delta) < 0.05:
-        return "本轮累计：较%s持平" % CUM_BASE_DATE
-    verb = "增加" if delta > 0 else "减少"
-    return ("本轮累计：较%s%s %.1f亿份（%+.1f%%），约 %.1f亿元"
-            % (CUM_BASE_DATE, verb, abs(delta), pct, amount))
+        return "本轮累计持平"
+    return "本轮累计 %+.1f%%" % pct
 
 
-def trigger_lines(row, md=False):
-    """三路触发口径各自的说明行（纯文本 / Markdown 共用）。"""
-    out = []
-    b = "**" if md else ""
-    if row.get("hit30"):
-        out.append(
-            "  尾盘占比 %s%.1f%%%s（滚动P90 %.1f%%，中位 %.1f%%），超中位 %+.1f个百分点"
-            % (b, row["ratio"], b, row["p90"], row["median"],
-               row["ratio"] - row["median"]))
+def trigger_chips(row, md=True):
+    """把成立的通路压成短标签（正文里最需要一眼看到的信息）。"""
+    chips = []
     if row.get("hit_full"):
-        out.append(
-            "  全天放量 %s%.2f倍%s（中位 %.1f亿手→当日 %.1f亿手），尾盘占比 %.1f%% 不弱于中位 %.1f%%"
-            % (b, row["full_mult"], b,
-               row.get("med_total", 0) / 1e8, row["vol_total"] / 1e8,
-               row["ratio"], row["median"]))
-    if row.get("flow_hit"):
-        out.append(
-            "  一级申赎 %s%.1f亿元%s（份额变动 %+.1f亿份），达到独立触发线 %.0f亿"
-            % (b, row["flow_amt_yi"], b, row.get("flow_delta_yi") or 0.0,
-               FLOW_TRIGGER_YI))
+        chips.append("全天放量 %.1f×" % row["full_mult"])
+    if row.get("hit30"):
+        chips.append("尾盘占比 %.1f%%（P90 %.1f%%）" % (row["ratio"], row["p90"]))
     if row.get("hit5"):
-        out.append("  最后5分钟占比 %s%.2f%%%s（预警线 %.1f%%）"
-                   % (b, row["ratio5"], b, row["p90_5"]))
-    # 组级被合并掉、但成员自身成立的信号，单独点名，避免像 12-09 的 588080 那样被淹没
-    if row.get("members"):
-        detail = []
-        for m in row.get("member_triggers") or []:
-            tag = []
-            if m.get("hit_full"):
-                tag.append("全天放量 %.1f倍" % (m.get("full_mult") or 0))
-            if m.get("hit30"):
-                tag.append("尾盘占比 %.1f%%" % m["ratio"])
-            if m.get("hit5"):
-                tag.append("5分钟占比 %.2f%%" % m["ratio5"])
-            if m.get("flow_hit"):
-                tag.append("申赎 %.0f亿" % (m.get("flow_amt_yi") or 0))
-            if tag:
-                detail.append("%s %s" % (m["code"], "、".join(tag)))
-        if detail:
-            out.append("  成员异动：%s" % ("；".join(detail)))
-    if row.get("missing"):
-        out.append("  数据缺失：%s（按其余成员合并计算）"
-                   % "/".join(row["missing"]))
-    if row.get("calib_days"):
-        out.append("  标定样本：近 %d 个交易日（滚动）" % row["calib_days"])
+        chips.append("末5分钟 %.2f%%（P90 %.1f%%）" % (row["ratio5"], row["p90_5"]))
+    out = []
+    for c in chips:
+        out.append("**%s**" % c if md else c)
     return out
 
 
+def member_line(row, md=True):
+    """组内单只异动点名（避免 588080 这类被组级合并淹没）。
+
+    单成员组（上证50/中证500/创业板）不重复输出——组就是那只 ETF，
+    再点一次名只是噪音。
+    """
+    codes = row.get("members") or []
+    if len(codes) <= 1:
+        return ""
+    items = []
+    for m in row.get("member_triggers") or []:
+        bits = []
+        if m.get("hit_full"):
+            bits.append("放量%.1f×" % (m.get("full_mult") or 0))
+        if m.get("hit30"):
+            bits.append("尾盘%.1f%%" % m["ratio"])
+        if m.get("hit5"):
+            bits.append("末5m%.2f%%" % m["ratio5"])
+        if m.get("flow_hit"):
+            bits.append("申赎%+.2f%%" % (m.get("flow_pct") or 0))
+        if bits:
+            items.append("%s %s" % (m["code"], "/".join(bits)))
+    return " ・".join(items)
+
+
+def head_text(row, md=True):
+    """标题行：组名或单只名；申赎方向明显时整体染色，一眼分辨增持/减持。"""
+    code = row["code"]
+    name = row["name"]
+    base = ("%s%s" % (code, name)) if row.get("members") else ("%s %s" % (code, name))
+    if not md:
+        return base
+    bold = "**%s**" % base
+    pct = row.get("flow_pct")
+    if pct is not None and abs(pct) >= FLOW_ALERT_PCT:
+        return (RED if pct > 0 else GREEN) % bold
+    return bold
+
+
+def conclusion_short(row):
+    """一句话结论，替代旧版长串的「尾盘承接迹象（买盘占优，交易主体未确认）」。"""
+    tail = row.get("tail_chg")
+    day = row.get("day_chg")
+    if tail is None:
+        return "尾盘放量（方向未知）"
+    if tail > 0.05:
+        return "尾盘承接" if (day is not None and day < 0) else "尾盘买盘占优"
+    if tail < -0.05:
+        return "尾盘打压" if (day is not None and day < 0) else "尾盘卖盘占优"
+    return "尾盘大额换手"
+
+
 def build_line(row, prev, conclusion):
+    """纯文本版（飞书降级 / 控制台输出）。"""
     chg = row["day_chg"]
     tail = row["tail_chg"]
-    chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
-    tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
-
-    lines = trigger_lines(row)
+    parts = [head_text(row, md=False)]
+    chips = trigger_chips(row, md=False)
+    fp = fmt_flow(row, md=False)
+    if fp:
+        chips.append(fp)
+    if chips:
+        parts.append("  " + " ・".join(chips))
+    metrics = []
+    if chg is not None:
+        metrics.append("当日 %+.2f%%" % chg)
+    if tail is not None:
+        metrics.append("尾盘 %+.2f%%" % tail)
     bt = book_text(row)
     if bt:
-        lines.append("  " + bt)
-    head = ("%s %s：" % (row["code"], row["name"]) if not row.get("members")
-            else "%s%s：" % (row["code"], row["name"]))
-
-    return (
-        "%s\n%s\n  当日 %s%s → %s\n  %s"
-        % (head, "\n".join(lines),
-           chg_txt, tail_txt, conclusion,
-           share_text(row, prev).replace("\n", "\n  "))
-    )
+        metrics.append(bt)
+    if metrics:
+        parts.append("  " + " ・".join(metrics))
+    parts.append("  " + share_text(row, prev))
+    ml = member_line(row, md=False)
+    if ml:
+        parts.append("  成员 " + ml)
+    if row.get("missing"):
+        parts.append("  缺数据 %s" % "/".join(row["missing"]))
+    return "\n".join(parts)
 
 
 def build_md_line(row, prev, conclusion):
-    """飞书卡片用 Markdown，关键数字加粗。"""
+    """飞书卡片版：三行以内，变异口径彩色加粗。"""
     chg = row["day_chg"]
     tail = row["tail_chg"]
-    chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
-    tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
-
-    lines = trigger_lines(row, md=True)
+    parts = [head_text(row, md=True)]
+    chips = trigger_chips(row, md=True)
+    fp = fmt_flow(row, md=True, force=True)
+    if fp:
+        money = flow_money_text(row)
+        chips.append(fp + ("" if not money else "（%s）" % money))
+    if chips:
+        parts.append(" ・".join(chips))
+    metrics = []
+    if chg is not None:
+        metrics.append("当日 %+.2f%%" % chg)
+    if tail is not None:
+        metrics.append("尾盘 %+.2f%%" % tail)
     book = row.get("book")
-    if book:
-        br = book.get("ratio")
-        if br is None:
-            lines.append("盘口深度：卖5 挂单为空（买5 %.0f手）" % book["buy5"])
-        else:
-            tag = ("买盘深度**显著占优**" if book.get("hit") else
-                   ("卖盘深度占优" if br <= 1.0 / BOOK_HIT_RATIO else "买卖深度中性"))
-            lines.append("盘口深度：收盘买5 %.0f手 / 卖5 %.0f手，比值 **%.2f**（%s）"
-                         % (book["buy5"], book["sell5"], br, tag))
-
-    head = ("**%s %s**" % (row["code"], row["name"]) if not row.get("members")
-            else "**%s%s**" % (row["code"], row["name"]))
-    return (
-        "%s\n%s\n当日 %s%s → **%s**\n%s"
-        % (head, "\n".join(lines),
-           chg_txt, tail_txt, conclusion, share_text(row, prev))
-    )
+    if book and book.get("ratio") is not None:
+        br = book["ratio"]
+        tag = "买盘占优" if book.get("hit") else (
+            "卖盘占优" if br <= 1.0 / BOOK_HIT_RATIO else "中性")
+        metrics.append("盘口 %.2f %s" % (br, tag))
+    if metrics:
+        parts.append(" ・".join(metrics))
+    parts.append(share_text(row, prev))
+    ml = member_line(row, md=True)
+    if ml:
+        parts.append("成员 " + ml)
+    if row.get("missing"):
+        parts.append("缺数据 " + "/".join(row["missing"]))
+    return "\n".join(parts)
 
 
 def append_log(rows, prev_map):
@@ -876,7 +1008,12 @@ def push_feishu(text, markdown=None, title=None):
                 "template": "red",
             },
             "elements": [{"tag": "div",
-                          "text": {"tag": "lark_md", "content": markdown}}],
+                          "text": {"tag": "lark_md", "content": markdown}},
+                         {"tag": "hr"},
+                         {"tag": "note", "elements": [
+                             {"tag": "plain_text",
+                              "content": "红=净申购　绿=净赎回　口径：尾盘占比/全天放量/"
+                                         "申赎比例三路并联，阈值按 180 日滚动标定"}]}],
         }
         payload = {"msg_type": "interactive", "card": card}
         payload.update(extra)
@@ -1158,6 +1295,7 @@ def build_group_rows(rows, prev_map):
                 "hit_full": bool(m.get("hit_full")),
                 "flow_hit": bool(m.get("flow_hit")),
                 "full_mult": m.get("full_mult") or 0.0,
+                "flow_pct": m.get("flow_pct"),
                 "flow_amt_yi": m.get("flow_amt_yi"),
             })
 
@@ -1207,15 +1345,31 @@ def build_group_rows(rows, prev_map):
             "missing": missing,
             "book": book,
         }
-        # 组级一级申赎：成员份额合计的变化金额
-        row["flow_amt_yi"] = None
+
+        # 组级申赎：按「成员份额合计的变化比例」判定，与单只口径一致。
+        # 组内各成员只数不等、规模差异大，所以先用总份额加权出比例，
+        # 再用组级 180 日 flow P90 当阈值。
+        g_prev_total = 0.0
+        g_cur_total = 0.0
+        for m in members:
+            pct_m = m.get("flow_pct")
+            if pct_m is None or not m.get("shares"):
+                continue
+            cur_m = m["shares"]
+            prev_m = cur_m / (1 + pct_m / 100.0) if pct_m > -100 else 0.0
+            g_cur_total += cur_m
+            g_prev_total += prev_m
+        row["flow_pct"] = None
         row["flow_hit"] = False
-        if prev_group and shares_sum and price:
-            delta = shares_sum - float(prev_group["shares"])
-            amt = abs(delta) / 1e8 * price
-            row["flow_amt_yi"] = amt
-            row["flow_delta_yi"] = delta / 1e8
-            if amt >= FLOW_TRIGGER_YI:
+        row["flow_median"] = g.get("flow_median")
+        row["flow_p90"] = g.get("flow_p90")
+        row["flow_calib_days"] = len(gr)
+        if g_prev_total > 0 and g_cur_total > 0:
+            row["flow_pct"] = (g_cur_total - g_prev_total) / g_prev_total * 100
+            row["flow_amt_yi"] = (abs(g_cur_total - g_prev_total) / 1e8
+                                  * (price or 0))
+            g_p90 = g.get("flow_p90") or 0.0
+            if g_p90 > 0 and abs(row["flow_pct"]) >= g_p90 * FLOW_TRIGGER_MULT:
                 row["flow_hit"] = True
         row["triggered"] = (row["hit30"] or row["hit5"]
                             or row["hit_full"] or row["flow_hit"])
@@ -1382,12 +1536,25 @@ def main(mode, target_date=None):
             r, r["member_hits"], share_delta_yi(r, r.get("prev")))
         r["conclusion"] = "%s｜信号强度：%s" % (action, conf)
 
+    # 按信号强度排序：尾盘占比超 P90 的倍数、申赎比例超 P90 的倍数、
+    # 全天放量倍数，三者取最大。最异常的排最前，避免弱信号淹没强信号。
+    def strength(r):
+        s = 0.0
+        if r.get("p90"):
+            s = max(s, r["ratio"] / r["p90"])
+        if r.get("flow_p90") and r.get("flow_pct") is not None:
+            s = max(s, abs(r["flow_pct"]) / r["flow_p90"])
+        if r.get("full_mult"):
+            s = max(s, r["full_mult"] / FULLDAY_MULT)
+        return s
+
+    triggered.sort(key=strength, reverse=True)
+
     alerts = [build_line(r, r.get("prev"), r["conclusion"]) for r in triggered]
     md_alerts = [build_md_line(r, r.get("prev"), r["conclusion"]) for r in triggered]
 
     text = "【ETF尾盘放量预警】%s\n%s" % (today, "\n".join(alerts))
     print(text)
-
     dry = os.environ.get("ETF_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     if dry:
         return 0
