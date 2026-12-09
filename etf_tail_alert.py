@@ -996,14 +996,18 @@ def main(mode, target_date=None):
     else:
         today = cn_today()
 
-    if mode == "cloud":
+    # 显式 --date 视为人工核对/回放，跳过所有去重，保证能完整算出当日结果
+    explicit = target_date is not None
+
+    if mode == "cloud" and not explicit:
         last = read_json(LAST_RUN_FILE)
         if last.get("date") == today and last.get("pushed"):
             print("[skip] 云端 %s 已推送，跳过本次补跑" % today, file=sys.stderr)
             return 0
 
     marker = read_json(LOCAL_PUSH_FILE)
-    local_pushed = marker.get("date") == today and marker.get("pushed")
+    local_pushed = (not explicit) and marker.get("date") == today \
+        and marker.get("pushed")
 
     if mode == "cloud" and local_pushed:
         write_json(LAST_RUN_FILE, {
@@ -1031,9 +1035,11 @@ def main(mode, target_date=None):
                                           "price": row["price"]}
         elif status != "no_data_today":
             print("[fetch] %s %s" % (etf[0], status), file=sys.stderr)
-    if rows:
+    # 显式 --date 是历史回放：不回写日志/快照，避免把「当前最新」数据
+    # 冒充成历史记录，也避免重复追加同一交易日
+    if rows and not explicit:
         append_log(rows, prev_map)
-    if snapshots:
+    if snapshots and not explicit:
         save_snapshots(today, snapshots)
 
     group_rows = build_group_rows(rows, prev_map)
@@ -1041,7 +1047,7 @@ def main(mode, target_date=None):
     missing_all = sorted({c for r in group_rows for c in r.get("missing", [])})
 
     def write_state(status, alerts=0, pushed=False):
-        if mode != "cloud":
+        if mode != "cloud" or explicit:
             return
         write_json(LAST_RUN_FILE, {
             "date": today, "status": status, "alerts": alerts,
