@@ -1,8 +1,10 @@
 {
-  "date": "2026-12-04",
-  "status": "skipped_local",
+  "date": "2026-12-09",
+  "status": "ok",
   "alerts": 0,
-  "pushed": true,
+  "pushed": false,
+  "rows": 14,
+  "missing": [],
   "mode": "cloud",
-  "ts": "2026-12-10T01:20:30.336409+08:00"
+  "ts": "2026-12-10T01:15:49.270057+08:00"
 }
