@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """ETF 尾盘30分钟放量预警（收盘后运行）
 
-规则：
-  - 尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量
-  - 触发条件：尾盘占比 > 预警线（常态期 P90）
-  - 触发时输出：ETF、较常态中位放量幅度、当日及尾盘涨跌、单日份额确认、
-                收盘盘口买5/卖5 深度对比
+规则（三路并联，任一成立即触发）：
+  1) 尾盘突袭：尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量 > 滚动 P90
+  2) 全天放量：当日全天量 >= 自身中位量 * FULLDAY_MULT，且尾盘占比不弱于自身中位
+     （捕捉「全天均匀建仓」——国家队最典型的手法，旧版尾盘占比口径会因分母
+      同步放大而失明，2026-12-09 的 588080 就是这样被漏掉的）
+  3) 一级申赎：单日净申购/赎回金额 >= FLOW_TRIGGER_YI 亿元
+     （真金白银证据，不受折溢价影响；旧版要求溢价>=0.1% 才提示，导致
+      折价状态下的 147 亿申购被整段吞掉）
+  - P90 改为滚动 ROLL_DAYS 个交易日自动重算，不再写死常态期常量
+  - 触发时输出：ETF、三重口径各自的指标、单日份额确认、收盘盘口买5/卖5 深度
   - 未触发：不输出、不推送
 份额说明：使用东方财富行情里的总份额字段（f84，单位为份），并保存每日快照；
          单日净增 = 当日快照 - 上一记录快照，对应最新披露口径（通常为 T-1）。
@@ -23,6 +28,7 @@ import hashlib
 import hmac
 import json
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -305,8 +311,12 @@ def save_snapshots(today, records):
 
 
 CUM_BASE_DATE = "2026-09-30"
-FLOW_ALERT_YI = 10.0  # 一级申赎金额达到 10 亿元才提示
+FLOW_ALERT_YI = 10.0  # 一级申赎金额达到 10 亿元才在正文里「提及」
+FLOW_TRIGGER_YI = 50.0  # 一级申赎金额达到 50 亿元直接算触发（独立于尾盘占比）
 BOOK_HIT_RATIO = 1.5  # 收盘买5/卖5 挂单量比 ≥ 此值视为买盘深度显著占优
+FULLDAY_MULT = 2.5  # 全天成交量 >= 自身中位 * 此倍数，视为全天放量
+ROLL_DAYS = 60  # 滚动标定窗口（交易日）；实际可用历史不足时按实际天数计算
+ROLL_MIN_DAYS = 15  # 滚动标定最少样本天数，不足则退回 config 写死的值
 TRADING_LOOKBACK_DAYS = 10  # 回补最近交易日时向前探测的天数上限
 # 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
 BASE_SHARES = {
@@ -322,6 +332,43 @@ BASE_SHARES = {
     "588080": 29068331008,
     "159915": 20615169245,
 }
+
+
+def percentile(values, q):
+    """线性插值分位数，与 calibrate_thresholds.py 口径一致。"""
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    vs = sorted(values)
+    idx = q * (len(vs) - 1)
+    lo = int(idx)
+    hi = min(lo + 1, len(vs) - 1)
+    frac = idx - lo
+    return vs[lo] * (1 - frac) + vs[hi] * frac
+
+
+def rolling_calib(days, today, fallback):
+    """用 today 之前 ROLL_DAYS 个交易日，滚动重算 median / p90 / p90_5。
+
+    返回 (median, p90, p90_5, sample_days)。样本不足 ROLL_MIN_DAYS 时
+    原样返回 fallback，避免历史太短时把阈值算飞。
+    """
+    past = sorted(d for d in days if d < today)[-ROLL_DAYS:]
+    ratios, totals = [], []
+    for d in past:
+        bs = sorted(days[d], key=lambda x: x["dt"])
+        if len(bs) < 5:
+            continue
+        tot = sum(b["volume"] for b in bs)
+        if tot <= 0:
+            continue
+        totals.append(tot)
+        ratios.append(bs[-1]["volume"] / tot * 100)
+    if len(ratios) < ROLL_MIN_DAYS:
+        return fallback[0], fallback[1], fallback[2], len(ratios)
+    return (statistics.median(ratios), percentile(ratios, 0.9),
+            fallback[2], len(ratios))
 
 
 def analyze(etf, today):
@@ -345,6 +392,29 @@ def analyze(etf, today):
         return None, "zero_volume"
     tail = today_bars[-1]["volume"]
     ratio = tail / total * 100
+    median, p90, p90_5, calib_days = rolling_calib(days, today,
+                                                   (median, p90, p90_5))
+    past_totals = []
+    for d in sorted(days):
+        if d >= today:
+            break
+        bs = sorted(days[d], key=lambda x: x["dt"])
+        if len(bs) < 5:
+            continue
+        tot_d = sum(b["volume"] for b in bs)
+        if tot_d > 0:
+            past_totals.append(tot_d)
+    med_total = statistics.median(past_totals) if past_totals else 0.0
+    full_mult = (total / med_total) if med_total else 0.0
+    # 供组级合并标定使用：{date: (全天量, 尾盘量)}
+    daily = {}
+    for d in sorted(days):
+        bs = sorted(days[d], key=lambda x: x["dt"])
+        if len(bs) < 5:
+            continue
+        tot_d = sum(b["volume"] for b in bs)
+        if tot_d > 0:
+            daily[d] = (tot_d, bs[-1]["volume"])
 
     close = today_bars[-1]["close"]
     prev_dates = sorted(d for d in days if d < today)
@@ -384,6 +454,8 @@ def analyze(etf, today):
 
     hit30 = ratio > p90
     hit5 = ratio5 is not None and ratio5 > p90_5
+    # 全天放量：量能倍数够大，且尾盘没有明显弱于常态（>中位）
+    hit_full = full_mult >= FULLDAY_MULT and ratio > median
 
     row = {
         "date": today,
@@ -394,8 +466,13 @@ def analyze(etf, today):
         "p90": p90,
         "ratio5": ratio5,
         "p90_5": p90_5,
+        "calib_days": calib_days,
+        "daily": daily,
         "hit30": hit30,
         "hit5": hit5,
+        "hit_full": hit_full,
+        "full_mult": full_mult,
+        "med_total": med_total,
         "vol_total": total,
         "vol_tail30": tail,
         "vol_total5": total5,
@@ -406,9 +483,35 @@ def analyze(etf, today):
         "shares": shares,
         "premium": premium,
         "book": book,
-        "triggered": hit30 or hit5,
+        "triggered": hit30 or hit5 or hit_full,
     }
     return row, "ok"
+
+
+def apply_flow_trigger(rows, prev_map):
+    """把「一级净申赎金额」并入触发判定。
+
+    份额变化要对比上一份快照，analyze() 阶段拿不到，故在 main 里补算。
+    金额 = |份额变化| * 价格，单位为元，换算成亿元。
+    """
+    for r in rows:
+        prev = prev_map.get(r["code"])
+        r["flow_amt_yi"] = None
+        r["flow_hit"] = False
+        if not prev or not r.get("shares"):
+            continue
+        try:
+            prev_shares = float(prev["shares"])
+        except Exception:
+            continue
+        delta = r["shares"] - prev_shares
+        amount_yi = abs(delta) / 1e8 * (r.get("price") or 0.0)
+        r["flow_amt_yi"] = amount_yi
+        r["flow_delta_yi"] = delta / 1e8
+        if amount_yi >= FLOW_TRIGGER_YI:
+            r["flow_hit"] = True
+            r["triggered"] = True
+    return rows
 
 
 def direction(chg):
@@ -450,6 +553,8 @@ def infer_conclusion(row, group_count, delta):
         action = "尾盘大额换手（方向不明）"
 
     score = 0
+    if row.get("hit_full"):
+        score += 1
     if row["ratio"] >= row["median"] * 2:
         score += 1
     if row["ratio"] >= row["median"] * 3:
@@ -530,7 +635,11 @@ def share_text(row, prev):
 
 
 def primary_flow_text(row, prev):
-    """一级大额申购/赎回提示：份额变化金额 ≥10亿元且折溢价方向一致。"""
+    """一级大额申购/赎回提示。
+
+    旧版要求「溢价 >= 0.1%」才输出，导致 2026-12-09 折价状态下的
+    147 亿 / 80 亿申购被整段吞掉。现在折溢价只影响措辞标注，不拦截输出。
+    """
     if not prev or not row.get("shares"):
         return ""
     try:
@@ -541,16 +650,25 @@ def primary_flow_text(row, prev):
     price = row.get("price") or 0.0
     amount = abs(delta_yi) * price
     prem = row.get("premium")
-    if amount < FLOW_ALERT_YI or prem is None:
+    if amount < FLOW_ALERT_YI:
         return ""
-    if delta_yi > 0 and prem >= 0.10:
-        return ("一级大额申购：+%.1f亿份（约%.1f亿元），溢价%.2f%%"
+    if prem is None:
+        prem_txt = "折溢价未知"
+    elif prem >= 0.10:
+        prem_txt = "溢价%.2f%%" % prem
+    elif prem <= -0.10:
+        prem_txt = "折价%.2f%%" % abs(prem)
+    else:
+        prem_txt = "折溢价%.2f%%（近平价）" % prem
+    trigger_txt = "【触发】" if amount >= FLOW_TRIGGER_YI else ""
+    if delta_yi > 0:
+        return ("一级大额申购%s：+%.1f亿份（约%.1f亿元），%s"
                 "（机构/做市为主，主体未确认）"
-                % (delta_yi, amount, prem))
-    if delta_yi < 0 and prem <= -0.10:
-        return ("一级净赎回：%.1f亿份（约%.1f亿元），折价%.2f%%"
+                % (trigger_txt, delta_yi, amount, prem_txt))
+    if delta_yi < 0:
+        return ("一级净赎回%s：%.1f亿份（约%.1f亿元），%s"
                 "（机构/做市为主，主体未确认）"
-                % (abs(delta_yi), amount, abs(prem)))
+                % (trigger_txt, abs(delta_yi), amount, prem_txt))
     return ""
 
 
@@ -584,35 +702,70 @@ def cumulative_text(row):
             % (CUM_BASE_DATE, verb, abs(delta), pct, amount))
 
 
+def trigger_lines(row, md=False):
+    """三路触发口径各自的说明行（纯文本 / Markdown 共用）。"""
+    out = []
+    b = "**" if md else ""
+    if row.get("hit30"):
+        out.append(
+            "  尾盘占比 %s%.1f%%%s（滚动P90 %.1f%%，中位 %.1f%%），超中位 %+.1f个百分点"
+            % (b, row["ratio"], b, row["p90"], row["median"],
+               row["ratio"] - row["median"]))
+    if row.get("hit_full"):
+        out.append(
+            "  全天放量 %s%.2f倍%s（中位 %.1f亿手→当日 %.1f亿手），尾盘占比 %.1f%% 不弱于中位 %.1f%%"
+            % (b, row["full_mult"], b,
+               row.get("med_total", 0) / 1e8, row["vol_total"] / 1e8,
+               row["ratio"], row["median"]))
+    if row.get("flow_hit"):
+        out.append(
+            "  一级申赎 %s%.1f亿元%s（份额变动 %+.1f亿份），达到独立触发线 %.0f亿"
+            % (b, row["flow_amt_yi"], b, row.get("flow_delta_yi") or 0.0,
+               FLOW_TRIGGER_YI))
+    if row.get("hit5"):
+        out.append("  最后5分钟占比 %s%.2f%%%s（预警线 %.1f%%）"
+                   % (b, row["ratio5"], b, row["p90_5"]))
+    # 组级被合并掉、但成员自身成立的信号，单独点名，避免像 12-09 的 588080 那样被淹没
+    if row.get("members"):
+        detail = []
+        for m in row.get("member_triggers") or []:
+            tag = []
+            if m.get("hit_full"):
+                tag.append("全天放量 %.1f倍" % (m.get("full_mult") or 0))
+            if m.get("hit30"):
+                tag.append("尾盘占比 %.1f%%" % m["ratio"])
+            if m.get("hit5"):
+                tag.append("5分钟占比 %.2f%%" % m["ratio5"])
+            if m.get("flow_hit"):
+                tag.append("申赎 %.0f亿" % (m.get("flow_amt_yi") or 0))
+            if tag:
+                detail.append("%s %s" % (m["code"], "、".join(tag)))
+        if detail:
+            out.append("  成员异动：%s" % ("；".join(detail)))
+    if row.get("missing"):
+        out.append("  数据缺失：%s（按其余成员合并计算）"
+                   % "/".join(row["missing"]))
+    if row.get("calib_days"):
+        out.append("  标定样本：近 %d 个交易日（滚动）" % row["calib_days"])
+    return out
+
+
 def build_line(row, prev, conclusion):
-    diff_pp = row["ratio"] - row["median"]
-    multiple = row["ratio"] / row["median"]
-    extra_pct = (multiple - 1) * 100
     chg = row["day_chg"]
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
 
-    lines = []
-    if row["hit30"]:
-        lines.append(
-            "  尾盘30分钟占比 %.1f%%（预警线 %.1f%%，常态中位 %.1f%%），"
-            "较常态中位 %+.1f个百分点（%.2f倍，%+.0f%%）"
-            % (row["ratio"], row["p90"], row["median"],
-               diff_pp, multiple, extra_pct))
-    if row["hit5"]:
-        lines.append("  最后5分钟占比 %.2f%%（预警线 %.1f%%）"
-                     % (row["ratio5"], row["p90_5"]))
-    if row.get("missing"):
-        lines.append("  数据缺失：%s（按其余成员合并计算）"
-                     % "/".join(row["missing"]))
+    lines = trigger_lines(row)
     bt = book_text(row)
     if bt:
         lines.append("  " + bt)
+    head = ("%s %s：" % (row["code"], row["name"]) if not row.get("members")
+            else "%s%s：" % (row["code"], row["name"]))
 
     return (
-        "%s %s：\n%s\n  当日 %s%s → %s\n  %s"
-        % (row["code"], row["name"], "\n".join(lines),
+        "%s\n%s\n  当日 %s%s → %s\n  %s"
+        % (head, "\n".join(lines),
            chg_txt, tail_txt, conclusion,
            share_text(row, prev).replace("\n", "\n  "))
     )
@@ -620,27 +773,12 @@ def build_line(row, prev, conclusion):
 
 def build_md_line(row, prev, conclusion):
     """飞书卡片用 Markdown，关键数字加粗。"""
-    diff_pp = row["ratio"] - row["median"]
-    multiple = row["ratio"] / row["median"]
-    extra_pct = (multiple - 1) * 100
     chg = row["day_chg"]
     tail = row["tail_chg"]
     chg_txt = "涨跌未知" if chg is None else "%+.2f%%" % chg
     tail_txt = "" if tail is None else "，尾盘30分钟 %+.2f%%" % tail
 
-    lines = []
-    if row["hit30"]:
-        lines.append(
-            "尾盘30分钟占比 **%.1f%%**（预警线 %.1f%%，常态中位 %.1f%%），"
-            "较常态中位 **%+.1f个百分点（%.2f倍，%+.0f%%）**"
-            % (row["ratio"], row["p90"], row["median"],
-               diff_pp, multiple, extra_pct))
-    if row["hit5"]:
-        lines.append("<font color='red'>最后5分钟占比 **%.2f%%**（预警线 %.1f%%）</font>"
-                     % (row["ratio5"], row["p90_5"]))
-    if row.get("missing"):
-        lines.append("数据缺失：%s（按其余成员合并计算）"
-                     % "/".join(row["missing"]))
+    lines = trigger_lines(row, md=True)
     book = row.get("book")
     if book:
         br = book.get("ratio")
@@ -652,9 +790,11 @@ def build_md_line(row, prev, conclusion):
             lines.append("盘口深度：收盘买5 %.0f手 / 卖5 %.0f手，比值 **%.2f**（%s）"
                          % (book["buy5"], book["sell5"], br, tag))
 
+    head = ("**%s %s**" % (row["code"], row["name"]) if not row.get("members")
+            else "**%s%s**" % (row["code"], row["name"]))
     return (
-        "**%s %s**\n%s\n当日 %s%s → **%s**\n%s"
-        % (row["code"], row["name"], "\n".join(lines),
+        "%s\n%s\n当日 %s%s → **%s**\n%s"
+        % (head, "\n".join(lines),
            chg_txt, tail_txt, conclusion, share_text(row, prev))
     )
 
@@ -666,7 +806,8 @@ def append_log(rows, prev_map):
         if not exists:
             writer.writerow(["date", "code", "name", "tail_ratio", "median",
                              "p90", "day_chg", "tail_chg", "triggered",
-                             "shares_yi", "share_chg_yi", "share_chg_pct"])
+                             "shares_yi", "share_chg_yi", "share_chg_pct",
+                             "full_mult", "flow_amt_yi", "flow_hit"])
         for r in rows:
             shares_yi = "" if not r.get("shares") else "%.2f" % (r["shares"] / 1e8)
             chg_yi = pct = ""
@@ -684,6 +825,9 @@ def append_log(rows, prev_map):
                 "" if r["day_chg"] is None else "%.2f" % r["day_chg"],
                 "" if r["tail_chg"] is None else "%.2f" % r["tail_chg"],
                 int(r["triggered"]), shares_yi, chg_yi, pct,
+                "%.2f" % r.get("full_mult", 0.0),
+                "" if r.get("flow_amt_yi") is None else "%.1f" % r["flow_amt_yi"],
+                int(bool(r.get("flow_hit"))),
             ])
 
 
@@ -921,7 +1065,10 @@ def commit_local_marker(obj):
 
 
 def build_group_rows(rows, prev_map):
-    """同一指数的多只ETF按成交量合并，计算组级占比。"""
+    """同一指数的多只ETF按成交量合并，计算组级占比。
+
+    组级 median / p90 同样按 ROLL_DAYS 滚动重算，与单只口径保持一致。
+    """
     by_code = {r["code"]: r for r in rows}
     out = []
     for g in GROUPS:
@@ -930,6 +1077,7 @@ def build_group_rows(rows, prev_map):
             print("[group] %s 全部成员数据缺失，跳过" % g["name"],
                   file=sys.stderr)
             continue
+        today = members[0]["date"]
         missing = [c for c in g["codes"] if c not in by_code]
         if missing:
             print("[group] %s 缺少成员: %s" % (g["name"], ",".join(missing)),
@@ -939,6 +1087,28 @@ def build_group_rows(rows, prev_map):
         if total <= 0:
             continue
         ratio = tail / total * 100
+
+        # 组级滚动标定：把各成员的日序列按日相加后重算
+        agg = {}
+        for m in members:
+            for d, (tot_d, tail_d) in (m.get("daily") or {}).items():
+                slot = agg.setdefault(d, [0.0, 0.0])
+                slot[0] += tot_d
+                slot[1] += tail_d
+        past = sorted(d for d in agg if d < today)[-ROLL_DAYS:]
+        gr, gt = [], []
+        for d in past:
+            tot_d, tail_d = agg[d]
+            if tot_d > 0:
+                gr.append(tail_d / tot_d * 100)
+                gt.append(tot_d)
+        if len(gr) >= ROLL_MIN_DAYS:
+            g_median = statistics.median(gr)
+            g_p90 = percentile(gr, 0.9)
+        else:
+            g_median, g_p90 = g["median"], g["p90"]
+        g_med_total = statistics.median(gt) if gt else 0.0
+        g_full_mult = (total / g_med_total) if g_med_total else 0.0
 
         total5 = sum(r["vol_total5"] for r in members)
         tail5 = sum(r["vol_tail5"] for r in members)
@@ -974,7 +1144,8 @@ def build_group_rows(rows, prev_map):
 
         member_triggers = []
         for m in members:
-            if not (m["hit30"] or m["hit5"]):
+            if not (m["hit30"] or m["hit5"] or m.get("hit_full")
+                    or m.get("flow_hit")):
                 continue
             member_triggers.append({
                 "code": m["code"],
@@ -984,6 +1155,10 @@ def build_group_rows(rows, prev_map):
                 "p90_5": m["p90_5"],
                 "hit30": m["hit30"],
                 "hit5": m["hit5"],
+                "hit_full": bool(m.get("hit_full")),
+                "flow_hit": bool(m.get("flow_hit")),
+                "full_mult": m.get("full_mult") or 0.0,
+                "flow_amt_yi": m.get("flow_amt_yi"),
             })
 
         # 组级盘口：各成员买5/卖5 挂单量直接相加
@@ -1002,15 +1177,18 @@ def build_group_rows(rows, prev_map):
 
         row = {
             "code": g["name"],
-            "name": "（%s）" % "/".join(g["codes"]),
-            "members": g["codes"],
+            "name": "（%s）" % "/".join(g["codes"]),            "members": g["codes"],
             "ratio": ratio,
             "ratio5": ratio5,
-            "median": g["median"],
-            "p90": g["p90"],
+            "median": g_median,
+            "p90": g_p90,
             "p90_5": g["p90_5"],
-            "hit30": ratio > g["p90"],
+            "calib_days": len(gr),
+            "hit30": ratio > g_p90,
             "hit5": ratio5 is not None and ratio5 > g["p90_5"],
+            "hit_full": g_full_mult >= FULLDAY_MULT and ratio > g_median,
+            "full_mult": g_full_mult,
+            "med_total": g_med_total,
             "vol_total": total,
             "vol_tail30": tail,
             "vol_total5": total5,
@@ -1029,7 +1207,18 @@ def build_group_rows(rows, prev_map):
             "missing": missing,
             "book": book,
         }
-        row["triggered"] = row["hit30"] or row["hit5"]
+        # 组级一级申赎：成员份额合计的变化金额
+        row["flow_amt_yi"] = None
+        row["flow_hit"] = False
+        if prev_group and shares_sum and price:
+            delta = shares_sum - float(prev_group["shares"])
+            amt = abs(delta) / 1e8 * price
+            row["flow_amt_yi"] = amt
+            row["flow_delta_yi"] = delta / 1e8
+            if amt >= FLOW_TRIGGER_YI:
+                row["flow_hit"] = True
+        row["triggered"] = (row["hit30"] or row["hit5"]
+                            or row["hit_full"] or row["flow_hit"])
         row["prev"] = prev_group
         out.append(row)
     return out
@@ -1111,8 +1300,11 @@ def main(mode, target_date=None):
 
     if mode == "cloud" and not explicit:
         last = read_json(LAST_RUN_FILE)
-        if last.get("date") == today and last.get("pushed"):
-            print("[skip] 云端 %s 已推送，跳过本次补跑" % today, file=sys.stderr)
+        if last.get("date") == today and (last.get("pushed")
+                                          or last.get("processed")):
+            print("[skip] 云端 %s 已处理（pushed=%s status=%s），跳过本次补跑"
+                  % (today, last.get("pushed"), last.get("status")),
+                  file=sys.stderr)
             return 0
 
     marker = read_json(LOCAL_PUSH_FILE)
@@ -1151,6 +1343,8 @@ def main(mode, target_date=None):
                                           "price": row["price"]}
         elif status != "no_data_today":
             print("[fetch] %s %s" % (etf[0], status), file=sys.stderr)
+    # 份额变化需要对比上一份快照，analyze() 阶段拿不到，这里补算触发标记
+    apply_flow_trigger(rows, prev_map)
     # 显式 --date 是历史回放：不回写日志/快照，避免把「当前最新」数据
     # 冒充成历史记录，也避免重复追加同一交易日
     if rows and not explicit:
@@ -1165,9 +1359,13 @@ def main(mode, target_date=None):
     def write_state(status, alerts=0, pushed=False):
         if mode != "cloud" or explicit:
             return
+        # processed 与 pushed 分开：无信号日也要标记「当天已跑完」，
+        # 否则隔夜兜底 / 重复 dispatch 会反复重抓、重复追加日志。
         write_json(LAST_RUN_FILE, {
             "date": today, "status": status, "alerts": alerts,
-            "pushed": pushed, "rows": len(rows), "missing": missing_all,
+            "pushed": pushed,
+            "processed": pushed or status in ("ok", "partial", "no_data"),
+            "rows": len(rows), "missing": missing_all,
             "mode": "cloud", "ts": cn_now().isoformat()})
 
     if not triggered:
