@@ -10,8 +10,11 @@ on:
   # 次日 07:00（北京）补跑一次，脚本会自动回补最近已收盘交易日。
   # 正常情况下它会读到 state/last_run.json 已推送而直接跳过，不会重复打扰。
   schedule:
-    # 23:00 UTC（周日~周四）= 次日 07:00 北京
+    # 23:00 UTC（周日~周四）= 次日 07:00 北京（隔夜兜底）
     - cron: '0 23 * * 0-4'
+    # 06:50 UTC（周一~周五）= 当日 14:50 北京（提前预热）
+    # 运行到该步骤后在进程内 sleep 到 15:10 再发射，不依赖 cron 的精度。
+    - cron: '50 6 * * 1-5'
   workflow_dispatch:
     inputs:
       source:
@@ -46,6 +49,13 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Wait until 15:10 Beijing (precise dispatch)
+        # 仅 schedule 触发时等待；workflow_dispatch 手动跑不应该被拖住。
+        # precise_wait.py 只保留「提前熔断」：已过点时立即返回，
+        # 保证晚到仍能补发（补哪一天由 etf_tail_alert.py 的 resolve_target 决定）。
+        if: github.event_name == 'schedule'
+        run: python precise_wait.py --target 15:10
 
       - name: Run ETF tail alert
         env:
