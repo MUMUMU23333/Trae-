@@ -6,4 +6,5 @@ __pycache__/
 *.secret
 
 etf_alert_config.json
-etf_tail_alert_log.csv
+# etf_tail_alert_log.csv 不再忽略：它是逐日去重后的历史台账，
+# 由 GitHub Actions 一并提交，供事后复核「某天到底算了什么」。
