@@ -1,12 +1,11 @@
 {
-  "date": "2026-12-09",
+  "date": "2026-12-10",
   "status": "ok",
-  "alerts": 2,
-  "pushed": true,
+  "alerts": 0,
+  "pushed": false,
   "processed": true,
   "rows": 14,
   "missing": [],
   "mode": "cloud",
-  "ts": "2026-12-10T02:51:14.874751+08:00",
-  "note": "2026-12-10 手工补推（触发层改造后回放）"
+  "ts": "2026-12-10T15:11:24.395555+08:00"
 }
