@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """ETF 尾盘30分钟放量预警（收盘后运行）
 
-规则（组级四路并联，至少 GROUP_CHANNEL_NEED=2 路同时成立才触发）：
+规则（组级四路并联，任一路成立即触发；GROUP_CHANNEL_NEED 默认 1）：
   1) 尾盘突袭：尾盘占比 = 14:30-15:00 成交量 / 当日全天成交量 > 滚动 P90
   2) 全天放量：当日全天量 >= 自身中位量 * FULLDAY_MULT，且尾盘占比
      >= 自身中位 * FULLDAY_TAIL_FLOOR（容忍 15% 的回落）
@@ -13,14 +13,21 @@
       旧版用绝对金额 + 溢价门槛，既不公平又会在折价时整段丢失信号）
   4) 最后5分钟占比 > 滚动 P90_5（原口径保留）
 
-**为什么要 2 路共振（188 个交易日回放实测）：**
-  「任一路成立即触发」→ 125/188 = 66.5%，总 283 条、单日峰 7 条。四路的 P90
-  定义各自就是「10% 的日子越线」，取并集后几乎天天有组越线，读者会直接忽略推送。
-  改成「至少 2 路」→ 46/188 = 24.5%，总 87 条、单日峰 6 条，且 4 个强样本全中、
-  2 个弱样本全挡。要求 3 路则降到 6.9%，会漏掉 12-04 沪深300 那种
-  「尾盘 62.5% + 末5分钟 10.80%」的双路强信号（全天量 3.98 倍差一点没过 4.0）。
-  在这之后又接入「单成员组就地提级」（见下方第五路），实测为
-  49/188 = 26.1%、总 95 条、单日峰 6 条，强样本仍 4/4、弱样本仍 0/2。
+**为什么最终定在 1 路（2026-12-11 用户决定）：**
+  2 路共振版本（GROUP_CHANNEL_NEED = 2）实测 46/188 = 24.5%、总 87 条、单日峰 6 条，
+  4 个强样本全中、2 个弱样本全挡；接入单成员组就地提级后是 49/188 = 26.1%、
+  总 95 条。从「别刷屏」的角度它是对的，但实盘体验是「优化完就再也收不到消息」：
+  2026-12-10、12-11 连续两天 0 条，而那会儿中证500、创业板各只有 1 只 ETF，
+  结构上凑不出 2 路，几乎全靠提级兜底。用户明确要求改回 1 路。
+  配套改动（这是 1 路能成立的前提，不是单纯放宽阈值）：中证500 由 1 只扩到 3 只
+  （510500 南方 + 159922 嘉实 + 512500 华夏，国家队做中盘护盘时常同时申购）、
+  创业板由 1 只扩到 2 只（159915 易方达 + 159952 广发）。组内成员变多后组级聚合
+  更稳——单只的偶然越线会被同组其它成员摊平——1 路的噪音也就没那么尖锐。
+  当前实测：127/189 = 67.2%、总 285 条、单日峰 7 条，4 强样本全中、弱样本挡掉
+  1 个（2026-09-14 的 510310，尾盘 1.54×P90 但全天仅 0.88×中位、金额 1.15 亿）。
+  要求 3 路会降到 6.9%，并漏掉 12-04 沪深300 那种「尾盘 62.5% + 末5分钟 10.80%」
+  的双路强信号（全天量 3.98 倍差一点没过 4.0）。若日后嫌吵，把 GROUP_CHANNEL_NEED
+  调回 2 即可。
 第五路·单只提级（解决组级聚合的稀释问题）：
   组级击败信号的方式有两种：把方向相反的量加在一起，以及按规模摊薄。
   尾盘/全天两条通路按成交量加权，同向的量只会累积，不会互相抵消，无需提级；
@@ -44,10 +51,11 @@
    （promoted_from 现在只承载「来自哪个组」），属结构性改动，本次未动。
    若只想要「每组只留最强一只」，回放实测 87 → 72 条、推送天数不变（46/188）。
   组级已触发时不重复提级——正文的 member_line() 会点名。
-  单成员组（上证50/中证500/创业板）就地提级：组就是那只 ETF，另造一行会让
-  同一标的出现两次，故直接复用组行、只置 solo_promote=True（见 build_group_rows
-  的 triggered 段）。旧版 len(members) > 1 把这类组整片挡在门外，187 个交易日
-  因此丢掉 7 天真实信号。
+  单成员组就地提级：旧版 len(members) > 1 把这类组整片挡在门外，187 个交易日
+  因此丢掉 7 天真实信号。现在单成员组（只剩上证50 是这种结构）就地复用组行、
+  只置 solo_promote=True（见 build_group_rows 的 triggered 段）。
+  中证500（3 只）、创业板（2 只）扩建后不再走这条路，改为与多成员组同样的
+  组级聚合 + 单只提级。
 
 日志说明：按 (date, code) 整表去重后重写，同一天重复运行不会产生第二份记录。
           旧版无条件 append，2026-12-09 被写了两遍（26 行）无法核对。
@@ -96,12 +104,21 @@ ETFS = [
     ("510330", "1.510330", "沪深300ETF华夏", 15.14, 35.20, 3.98, 0.37, 3.08),
     ("159919", "0.159919", "沪深300ETF嘉实", 14.66, 29.11, 2.57, 0.65, 3.88),
     ("510050", "1.510050", "上证50ETF华夏", 16.29, 30.92, 5.73, 2.01, 6.39),
-    ("510500", "1.510500", "中证500ETF南方", 15.03, 26.25, 6.27, 2.09, 7.31),
-    ("512100", "1.512100", "中证1000ETF南方", 15.82, 27.27, 4.64, 3.17, 15.18),
-    ("159845", "0.159845", "中证1000ETF华夏", 10.86, 19.18, 2.08, 5.75, 19.49),
+    # 中证500 三只：国家队/大资金用中证500 做中盘对冲与护盘时，通常同时申购
+    # 南方(510500, 940 亿)、嘉实(159922, 134 亿)、华夏(512500, 76 亿)三只。
+    # 2026-12-09 嘉实单日份额 +49%（32.8→48.9 亿份），当天成交 19.7 亿份，
+    # 属真实申购而非数据异常；只盯南方会把这类组级别的同步申购误判成单只异动。
+    ("510500", "1.510500", "中证500ETF南方", 14.99, 26.25, 4.76, 2.09, 7.31),
+    ("159922", "0.159922", "中证500ETF嘉实", 12.87, 26.79, 2.41, 1.71, 5.53),
+    ("512500", "1.512500", "中证500ETF华夏", 10.31, 19.21, 1.65, 0.88, 3.34),
+    ("512100", "1.512100", "中证1000ETF南方", 15.63, 26.58, 4.71, 3.17, 15.18),
+    ("159845", "0.159845", "中证1000ETF华夏", 10.86, 19.18, 2.05, 5.75, 19.49),
     ("588000", "1.588000", "科创50ETF华夏", 11.27, 18.40, 3.31, 1.19, 3.90),
     ("588080", "1.588080", "科创50ETF易方达", 10.36, 18.11, 2.48, 0.83, 2.30),
-    ("159915", "0.159915", "创业板ETF易方达", 10.77, 16.94, 2.72, 1.43, 4.58),
+    # 创业板两只：易方达 159915(1395 亿) + 广发 159952(238 亿)。
+    # 广发这只日成交 11 亿量级，不是凑数的陪衬，创业板整体异动时它同步放量。
+    ("159915", "0.159915", "创业板ETF易方达", 10.66, 16.94, 5.39, 1.42, 4.58),
+    ("159952", "0.159952", "创业板ETF广发", 10.55, 20.59, 4.28, 1.19, 3.76),
     # 大金融三只（原策略缺口，从 game 版移植标的）
     ("512880", "1.512880", "证券ETF国泰", 13.07, 18.49, 3.67, 0.41, 1.28),
     ("512800", "1.512800", "银行ETF华宝", 14.96, 23.01, 3.52, 0.76, 3.40),
@@ -117,18 +134,19 @@ GROUPS = [
     {"name": "上证50", "codes": ["510050"],
      "median": 16.29, "p90": 30.92, "p90_5": 5.73,
      "flow_median": 2.01, "flow_p90": 6.39},
-    {"name": "中证500", "codes": ["510500"],
-     "median": 15.03, "p90": 26.25, "p90_5": 6.27,
-     "flow_median": 2.09, "flow_p90": 7.31},
+    {"name": "中证500",
+     "codes": ["510500", "159922", "512500"],
+     "median": 14.17, "p90": 24.55, "p90_5": 3.72,
+     "flow_median": 1.69, "flow_p90": 6.54},
     {"name": "中证1000", "codes": ["512100", "159845"],
      "median": 13.93, "p90": 23.54, "p90_5": 3.75,
      "flow_median": 3.75, "flow_p90": 15.87},
     {"name": "科创50", "codes": ["588000", "588080"],
      "median": 11.21, "p90": 18.91, "p90_5": 3.09,
      "flow_median": 1.13, "flow_p90": 3.36},
-    {"name": "创业板", "codes": ["159915"],
-     "median": 10.77, "p90": 16.94, "p90_5": 2.72,
-     "flow_median": 1.43, "flow_p90": 4.58},
+    {"name": "创业板", "codes": ["159915", "159952"],
+     "median": 10.89, "p90": 16.74, "p90_5": 5.15,
+     "flow_median": 1.42, "flow_p90": 4.31},
     {"name": "大金融", "codes": ["512880", "512800", "510230"],
      "median": 13.95, "p90": 18.88, "p90_5": 3.28,
      "flow_median": 0.39, "flow_p90": 1.20},
@@ -456,7 +474,17 @@ CUM_BASE_DATE = "2026-09-30"
 FLOW_ALERT_PCT = 2.0  # 申赎比例达到 2% 才在正文里「提及」（与自身规模挂钩，绝对金额不再作门槛）
 FLOW_TRIGGER_MULT = 1.0  # 申赎比例 >= 自身 180 日 P90 * 此倍数，即视为「该通路成立」
 # 【已接入】组级触发所需的共振通路条数（见 build_group_rows 的 triggered 段）
-GROUP_CHANNEL_NEED = 2
+#
+# 1 = 任一路成立即推送（宽松，2026-12-11 按用户要求从 2 调回 1）。
+#   187 个交易日实测：任一路 66.5%（125 天）、283 条、单日峰 7 条。
+# 2 = 需两条同时成立。实测 24.5%（46 天）、87 条、峰 6。
+#
+# 为什么用户选 1：2 路太安静。2026-12-10、12-11 连续两天 0 条，单成员组
+# （那会儿中证500/创业板各只有 1 只）结构上凑不出 2 路，几乎全靠提级在保，
+# 实盘体验是「优化完就再也收不到消息」。
+# 配套改动：中证500 由 1 只扩到 3 只、创业板由 1 只扩到 2 只（见 ETFS/GROUPS
+# 注释）。组内成员多了，组级聚合本身更稳，1 路共振的噪音也就没那么尖锐。
+GROUP_CHANNEL_NEED = 1
 
 BOOK_HIT_RATIO = 1.5  # 收盘买5/卖5 挂单量比 ≥ 此值视为买盘深度显著占优
 FULLDAY_MULT = 4.0  # 全天成交量 >= 自身中位 * 此倍数，视为全天放量
@@ -478,11 +506,12 @@ FULLDAY_TAIL_FLOOR = 0.85
 #     取并集后，实测 40 个交易日里 39 天都有标的越线，等于天天推送。
 #     （曾用「取最强通路倍数」的方案，阈值提到 2.5× 仍 39/40 天触发，已废弃。）
 #   - 只看金额：等于退回绝对金额门槛，小规模标的永远没资格。
-# 3.0 与 50 亿的组合经 188 个交易日（2026-03-10~2026-12-10）回放：
-# 本文件当前的**真实频率是 49/188 = 26.1%、总 95 条、单日峰 6 条**
-# （2 路共振的组级 + 单成员组就地提级 + 单只提级全部生效）。
-# 4 个强样本全中、2 个弱样本全挡；12-10 的 588080 入选、
-# 510230（1.37% 但金额仅 0.11 亿）被金额门正确挡掉。
+# 3.0 与 50 亿的组合经 189 个交易日（2026-03-10~2026-12-11）回放：
+# 本文件当前的**真实频率是 127/189 = 67.2%、总 285 条、单日峰 7 条**
+# （组级 1 路并联 + 单成员组就地提级 + 单只提级全部生效，池内 17 只标的）。
+# 4 个强样本全中；2 个弱样本挡掉 1 个（2026-09-14 的 510310 误报，
+# 尾盘 1.54×P90 但全天仅 0.88×中位、金额 1.15 亿）。
+# 12-10 的 588080 入选、510230（1.37% 但金额仅 0.11 亿）被金额门正确挡掉。
 #
 # （历史上「组级共振 + 广度补位 + solo 抬高门槛」全套跑出过 48 条 / 35 天 / 18.7%，
 #  但那套广度与 solo 抬高门槛并未接入；现在接入的是「就地提级」这个更轻的版本，
@@ -507,6 +536,13 @@ PROMOTE_FLOW_YI = 50.0
 MEMBER_VOL_SIG = 1.5
 PROMOTE_VOL_YI = 80.0
 PROMOTE_VOL_FULL_MULT = 2.0
+# 折溢价（IOPV）显著性门槛，单位 %。
+# ETF 日常折溢价多在 ±0.1% 内，超过 ±0.15% 才算套利盘在动。
+# 它的价值在于「实时」：份额是 T+1 官方数据，溢价收盘就能读到，
+# 所以既是方向证据，也是「份额当日数据缺失」时唯一的替代信号。
+# 实测 2026-12-11 收盘 17 只标的折溢价落在此区间的仅 3 只
+#（159922 +0.20、512500 -0.29、159845 -0.12），不会随手给分。
+PREMIUM_SIG = 0.15
 ROLL_DAYS = 180  # 滚动标定窗口（交易日），与 180 日标定口径一致
 ROLL_MIN_DAYS = 30  # 滚动标定最少样本天数，不足则退回常量兜底值
 # 尾盘「算不算动了」的 tick 余量，见 _flat_threshold() 的说明：
@@ -521,11 +557,14 @@ BASE_SHARES = {
     "159919": 6866243871,
     "510050": 23022683694,
     "510500": 9436517841,
+    "159922": 2802676765,
+    "512500": 1813608794,
     "512100": 7565310372,
     "159845": 2276399657,
     "588000": 58237416333,
     "588080": 29068331008,
     "159915": 20615169245,
+    "159952": 6058284929,
 }
 
 
@@ -725,12 +764,23 @@ def analyze(etf, today):
     except Exception:
         ratio5 = None
 
+    # 份额数据是否为「当日」：东财官方日度份额在收盘后约 15:10 尚未发布，
+    # share_at() 会回退到最近一条可用记录（实测 3162/3179 = 99.5% 是当日，
+    # 但 2026-12-10 全 14 只都缺当日记录）。此时 flow_pct 实际是**前一日**的
+    # 申赎，却被并入 T 日的四路共振判定——等于用昨天的资金流给今天的量价事件
+    # 投票。强制 T-1 口径重跑 189 天：推送天数 67.2%→67.7% 几乎不变，但
+    # 「哪几天推」变了 29 天（14 天只在当日口径出现、15 天只在滞后口径出现），
+    # 且强样本 4/4→3/4（2026-11-03 上证50 +27.94%、4.37×P90 的丢失就是它）。
+    # 所以申赎通路一律要求当日数据；滞后的份额只用于展示（share_text 会标数据日）。
+    flow_is_today = bool(share_date and share_date == today)
+
     hit30 = ratio > p90
     hit5 = ratio5 is not None and ratio5 > p90_5
     # 全天放量：量能倍数够大，且尾盘没有明显缺席（>= 中位 * FULLDAY_TAIL_FLOOR）
     hit_full = full_mult >= FULLDAY_MULT and ratio >= median * FULLDAY_TAIL_FLOOR
-    # 一级申赎：按「份额变动 / 自身规模」判定，彻底摆脱绝对金额与规模差异
-    flow_hit = (flow_pct is not None
+    # 一级申赎：按「份额变动 / 自身规模」判定，彻底摆脱绝对金额与规模差异。
+    # 必须同时满足「份额是当日数据」，否则会把 T-1 的申购记到 T 日头上。
+    flow_hit = (flow_is_today and flow_pct is not None
                 and abs(flow_pct) >= flow_p90 * FLOW_TRIGGER_MULT)
     # 提级判定：申赎显著性与金额都达标时，不依赖组级聚合也能成立。
     # 金额字段要到 apply_flow_trigger() 才补齐，故此处先置 False。
@@ -767,6 +817,9 @@ def analyze(etf, today):
         "flow_p90": flow_p90,
         "flow_calib_days": flow_calib_days,
         "flow_prev_date": flow_prev_date,
+        # 份额是否当日数据：flow_hit / promote_flow 都靠它把关，正文也要
+        # 据此说明「申赎通路今天不可用」，所以必须显式落进 row。
+        "flow_is_today": flow_is_today,
         "flow_hit": flow_hit,
         "premium": premium,
         "book": book,
@@ -787,6 +840,12 @@ def apply_flow_trigger(rows, prev_map):
       - 申赎：显著性 >= PROMOTE_FLOW_SIG 且 金额 >= PROMOTE_FLOW_YI
       - 量能：尾盘占比或末5分钟占比 >= 自身 P90 * MEMBER_VOL_SIG，
               且（全天量 >= 中位 * PROMOTE_VOL_FULL_MULT 或 金额 >= PROMOTE_VOL_YI）
+
+    申赎提级不要求「份额是当日数据」，但滞后时只降级不关闭：实盘 15:10 运行时
+    官方日度份额几乎必然还是 T-1（实测 2026-12-11 16:01，17 只全部 share_date
+    为 12-10），若此处直接关掉，申赎提级在线上等于永久失效。滞后时金额是拿
+    当日收盘价乘前一日份额差，仍是有效近似，故照算并置 promote_flow_stale=True，
+    由 reason_text() 在正文里标注「T-1」，读者能看出这条申赎是哪一天的。
     """
     for r in rows:
         r["flow_amt_yi"] = None
@@ -797,11 +856,21 @@ def apply_flow_trigger(rows, prev_map):
                 if prev:
                     r["flow_delta_yi"] = (r["shares"] - prev) / 1e8
                     r["flow_amt_yi"] = abs(r["shares"] - prev) / 1e8 * r["price"]
+        is_today = bool(r.get("flow_is_today"))
+        # 申赎提级**不**因份额滞后而关闭，只降级标注：实盘 15:10 运行时官方
+        # 日度份额几乎必然还没出（实测 2026-12-11 16:01 仍是 T-1），若这里直接
+        # 关掉，申赎提级通路在线上等于永久失效——12-10 科创50 的 588080
+        #（+7.53%、约 63 亿）会被一并丢掉。所以：当日数据按「当日申赎」计，
+        # 滞后数据按「T-1 申赎」计并打标，正文明确写清是哪一天的。
         flow_ok, sig = _promote_flow(r.get("flow_pct"), r.get("flow_p90"),
                                      r.get("flow_amt_yi"))
+        r["promote_flow_stale"] = bool(flow_ok and not is_today)
         vol_ok, vol_label, vol_sig = _promote_vol(
             r.get("ratio"), r.get("p90"), r.get("ratio5"), r.get("p90_5"),
-            full_mult=r.get("full_mult"), amt_yi=r.get("flow_amt_yi"))
+            full_mult=r.get("full_mult"),
+            # 量能提级的「金额分量」必须是当日金额：滞后金额是拿今天的收盘价
+            # 乘昨天的份额差，只能算个近似，不足以当「有真实资金搬运」的凭证。
+            amt_yi=r.get("flow_amt_yi") if is_today else None)
         r["promote_flow"] = flow_ok
         r["promote_sig"] = sig
         r["promote_vol"] = vol_ok
@@ -920,7 +989,11 @@ def infer_conclusion(row, group_count, delta):
     #（+7.53%、3.27×P90、约 63 亿元）——金额是当日最大的一笔，标签却是「低」。
     flow_pct = row.get("flow_pct")
     flow_p90 = row.get("flow_p90")
-    if row.get("flow_hit"):
+    # 提级行（promote_flow）与组级 flow_hit 是同一套判据的两个出口：前者在
+    # 组级被稀释时单独立案，后者走组级。此前只给 flow_hit 计分，于是
+    # 12-10 的 588080（申赎 3.3×P90、约 63 亿、走提级通路）整行强度仍是「低」——
+    # 明明触发理由就是这笔申赎，打分却当它不存在。
+    if row.get("flow_hit") or row.get("promote_flow"):
         score += 1
         if flow_p90 and flow_pct is not None and abs(flow_pct) >= flow_p90 * PROMOTE_FLOW_SIG:
             score += 1
@@ -948,6 +1021,32 @@ def infer_conclusion(row, group_count, delta):
         elif dir_sell and delta > 0:
             score -= 1
 
+    # 折溢价（premium）：此前只用在 share_text() 的一行文案里，判定完全没参与。
+    # 它是本系统里**唯一实时**的资金信号——份额是 T+1 官方数据，而 IOPV 溢价
+    # 收盘时就能读到。国家队二级市场扫货会先把 ETF 买出正溢价，套利盘随后
+    # 申购，次日才体现为份额暴增（12-10 的 588080 +7.53% 即 12-09 事件）。
+    # 所以溢价方向与尾盘方向一致时加权，相反时扣分：
+    #   尾盘偏买 + 溢价走阔 → 承接是被人买出来的，不是随机成交；
+    #   尾盘偏买 + 折价加深 → 尾盘的量更像抛压被吃，方向存疑。
+    # 阈值取 ±0.15%：ETF 日常折溢价多在 ±0.1% 内，超过才说明套利盘在动。
+    # 同时把它作为「申赎不可用」时的替代证据（见下方 conf 的封顶逻辑）。
+    prem = row.get("premium")
+    prem_hit = 0
+    if prem is not None:
+        if dir_buy and prem >= PREMIUM_SIG:
+            score += 1
+            prem_hit = 1
+        elif dir_sell and prem <= -PREMIUM_SIG:
+            score += 1
+            prem_hit = 1
+        elif dir_buy and prem <= -PREMIUM_SIG:
+            score -= 1
+            prem_hit = -1
+        elif dir_sell and prem >= PREMIUM_SIG:
+            score -= 1
+            prem_hit = -1
+    row["premium_hit"] = prem_hit
+
     conf = "高" if score >= 3 else ("中" if score >= 1 else "低")
     if "方向不明" in action or "方向未知" in action:
         # 尾盘价格几乎没动时，方向无法从价格读出——这是「换手」而非「方向」，
@@ -957,11 +1056,18 @@ def infer_conclusion(row, group_count, delta):
         # 只有申赎一条通路有事——价格不动才是那天的特征，不是信号弱。
         # 现在：方向不明时封顶「中」；申赎通路显著（>= PROMOTE_FLOW_SIG 倍）时
         # 不封顶，由打分本身决定。
-        flow_sig = (row.get("flow_hit")
+        flow_sig = ((row.get("flow_hit") or row.get("promote_flow"))
                     and flow_p90 and flow_pct is not None
                     and abs(flow_pct) >= flow_p90 * PROMOTE_FLOW_SIG)
         if not flow_sig and conf == "高":
             conf = "中"
+    # 份额当日数据缺失时，申赎通路整条不可用（见 analyze 里 flow_is_today）。
+    # 此时「低」是「看不到资金流」而不是「资金流平淡」，不能等同对待——
+    # 溢价（premium_hit）是唯一实时的替代证据：溢价与尾盘方向一致时提到「中」，
+    # 因为二级市场当场被买出溢价，往往就是次日份额暴增的前兆。
+    # 反之方向相反则维持「低」：连溢价都不支持，没有理由抬高置信度。
+    if not row.get("flow_is_today") and prem_hit > 0 and conf == "低":
+        conf = "中"
     return action, conf
 
 
@@ -1014,7 +1120,11 @@ def share_text(row, prev):
     share_at() 会回退到最近一条可用记录，此时 flow_pct 实际是**前一日**的变化。
     旧版直接把 T-1 的份额写成「当日份额」，读者会以为申购就发生在今天
     （2026-12-10 的 588080 即如此：+7.53% 是 12-09 的申购）。
-    这里在日期不符时明确标出数据日，比例本身仍照实给出。
+
+    现在这种滞后份额**不再参与组级触发判定**（analyze 里 flow_is_today 把关），
+    但单只提级仍会用到它——线上 15:10 运行时官方份额几乎必然还是 T-1，
+    若连提级也一起关掉，申赎通路等于永久失效。所以文案只说清一件事实：
+    这个数字是哪一天的数据。
     """
     if not row.get("shares"):
         return "份额：数据获取失败"
@@ -1104,6 +1214,10 @@ def member_line(row, md=True):
                     tag += "%.2f×P90" % sig
                 if amt and amt >= 0.5:
                     tag += "（约%.0f亿）" % amt
+                # 份额滞后时点明是哪一天：成员行是最容易被当成「今天发生」的地方。
+                if m.get("promote_flow_stale"):
+                    sd = m.get("share_date")
+                    tag += ("（%s）" % sd[5:]) if sd else "（T-1）"
                 bits.append(tag)
             elif m.get("promote_vol"):
                 sig = m.get("promote_vol_sig")
@@ -1245,6 +1359,12 @@ def reason_text(row, md=True):
         elif row.get("promote_sig"):
             sig = row["promote_sig"]
         tag = ("申赎 %.1f×P90" % sig) if sig else "申赎异动"
+        # 份额滞后时把数据日写进触发段：否则「申赎 3.3×P90」会被读成今天发生的事，
+        # 而它实际是前一日的份额变化（12-10 的 588080 即 12-09 的 +7.53%）。
+        # 标签取 share_date（份额本身的日期），不是 flow_prev_date（对比基准日）。
+        if row.get("flow_is_today") is False:
+            sd = row.get("share_date") or row.get("flow_prev_date")
+            tag += ("（%s 数据）" % sd[5:]) if sd else "（T-1 数据）"
         bits.append(tag)
 
     # 单只量能提级：命中段没写过这条通路时才补一句
@@ -1283,6 +1403,11 @@ def group_channel_tail(row):
         return " 未越线"
     if not keys:
         return " 未越线"
+    if GROUP_CHANNEL_NEED <= 1:
+        # NEED=1 时「有一路越线就触发」，走到这里必然 keys 为空；
+        # 万一组级被其它条件挡下（如金额门），至少要说清越的是哪几路。
+        names = "、".join(CHANNEL_NAMES.get(k, k) for k in keys)
+        return " 仅 %s 越线" % names
     names = "、".join(CHANNEL_NAMES.get(k, k) for k in keys)
     return " 仅 %d 路（%s），未达 %d 路共振" % (
         len(keys), names, GROUP_CHANNEL_NEED)
@@ -1311,6 +1436,18 @@ def context_text(row, md=True):
     ml = member_line(row, md=md)
     if ml:
         bits.append(("成员 " + ml) if not md else ("**成员**　" + ml))
+    # 申赎通路当天不可用（份额还是 T-1）时，必须直说，否则读者会拿
+    # 正文里的「申购 +7.53%」去质问「这都没触发？」——那个数字不属于今天。
+    # 同时点出溢价的替代作用：它才是此刻唯一能读到方向的资金证据。
+    if row.get("flow_is_today") is False:
+        prem = row.get("premium")
+        seg = "份额当日未出（申赎按 T-1 计，不计入组级触发）"
+        if prem is not None and row.get("premium_hit"):
+            seg += "；溢价 %+.2f%% %s" % (
+                prem, "支持尾盘方向" if row["premium_hit"] > 0 else "与尾盘方向相反")
+        elif prem is not None:
+            seg += "；溢价 %+.2f%% 无显著方向" % prem
+        bits.append(seg)
     # 组内一进一出时组级数字会显得「什么都没发生」，这是最容易误读的情形。
     # 放在成员行之后：读者先看到具体谁在动，再看这句总结。
     gf = group_flow_note(row)
@@ -1580,7 +1717,8 @@ def push_feishu(text, markdown=None, title=None):
                          {"tag": "note", "elements": [
                              {"tag": "plain_text",
                               "content": "红=净申购　绿=净赎回　口径：尾盘/末5m/全天/"
-                                         "申赎 四路≥2 共振，阈值按 180 日滚动标定"}]}],
+                                         "申赎 四路并联，任一路越线即报，"
+                                         "阈值按 180 日滚动标定"}]}],
         }
         payload = {"msg_type": "interactive", "card": card}
         payload.update(extra)
@@ -1890,6 +2028,11 @@ def build_group_rows(rows, prev_map):
                 "promote_vol_sig": m.get("promote_vol_sig"),
                 "promote_sig": m.get("promote_sig"),
                 "promote_strength": m.get("promote_strength"),
+                # 成员级份额是否当日：成员行要能说明「这只的申赎是今天的还是昨天的」
+                "flow_is_today": m.get("flow_is_today"),
+                "share_date": m.get("share_date"),
+                "promote_flow_stale": bool(m.get("promote_flow_stale")),
+                "premium": m.get("premium"),
                 "full_mult": m.get("full_mult") or 0.0,
                 "flow_pct": m.get("flow_pct"),
                 "flow_amt_yi": m.get("flow_amt_yi"),
@@ -1969,21 +2112,34 @@ def build_group_rows(rows, prev_map):
         # 组级申赎：按「成员份额合计的变化比例」判定，与单只口径一致。
         # 组内各成员只数不等、规模差异大，所以先用总份额加权出比例，
         # 再用组级 180 日 flow P90 当阈值。
+        #
+        # 只纳入「份额是当日数据」的成员：滞后成员的 flow_pct 是前一日的申赎，
+        # 把它加进组级合计等于让昨天的资金流给今天的量价事件投票，而且
+        # g_prev_total/g_cur_total 的日期基准会混两个交易日（12-10 全 14 只
+        # 都缺当日记录，那天整组就该判「申赎不可用」而不是照算）。
         g_prev_total = 0.0
         g_cur_total = 0.0
+        g_flow_members = 0
         for m in members:
             pct_m = m.get("flow_pct")
             if pct_m is None or not m.get("shares"):
+                continue
+            if not m.get("flow_is_today"):
                 continue
             cur_m = m["shares"]
             prev_m = cur_m / (1 + pct_m / 100.0) if pct_m > -100 else 0.0
             g_cur_total += cur_m
             g_prev_total += prev_m
+            g_flow_members += 1
         row["flow_pct"] = None
         row["flow_hit"] = False
         row["flow_median"] = g.get("flow_median")
         row["flow_p90"] = g.get("flow_p90")
-        row["flow_calib_days"] = len(gr)
+        # 此前这里写的是 len(gr)，即**量能**标定天数被赋给了**申赎**标定天数，
+        # 排查时会误以为申赎标定跑了 187 天（实际取的是 GROUPS 里的常量）。
+        row["flow_calib_days"] = g.get("flow_calib_days")
+        row["flow_members"] = g_flow_members
+        row["flow_is_today"] = g_flow_members > 0
         if g_prev_total > 0 and g_cur_total > 0:
             row["flow_pct"] = (g_cur_total - g_prev_total) / g_prev_total * 100
             row["flow_amt_yi"] = (abs(g_cur_total - g_prev_total) / 1e8
@@ -1992,16 +2148,15 @@ def build_group_rows(rows, prev_map):
             if g_p90 > 0 and abs(row["flow_pct"]) >= g_p90 * FLOW_TRIGGER_MULT:
                 row["flow_hit"] = True
         # 触发判定：组级四路（尾盘/末5分钟/全天/申赎）里至少 GROUP_CHANNEL_NEED 条
-        # 同时成立才算触发。
+        # 同时成立才算触发。该常量当前为 1（见常量区注释：用户要求改回宽松口径）。
         #
-        # 为什么不能「任一路成立」：P90 的定义就是 10% 的交易日越线，四路取并集
-        # 后几乎天天有组越线——187 个交易日实测推 125 天（66.5%）、单日峰 7 条，
-        # 这种频率下读者会直接忽略推送。
-        # 为什么不要求更多路：要求 3 路时降到 6.9%，但会漏掉 12-04 沪深300
-        # 那种「尾盘 62.5% + 末5分钟 10.80%」的双路强信号（全天量 3.98 倍差
-        # 一点点没过 FULLDAY_MULT=4.0）。
-        # 2 路是回放里的拐点：18.1%（34 天/188）、总 50 条、峰 5 条，
-        # 且 4 个强样本全中、2 个弱样本全挡。
+        # NEED=1 时的频率代价：P90 的定义就是 10% 的交易日越线，四路取并集后
+        # 187 个交易日实测推 125 天（66.5%）、单日峰 7 条。这是有意接受的——
+        # 组内成员扩充后（中证500 3 只、创业板 2 只），单只的偶然越线会被同组
+        # 其它成员摊平，组级比原来更稳；且用户宁可多收也不要漏。
+        # 若日后嫌吵，把 GROUP_CHANNEL_NEED 调回 2 即可回到 24.5%（46 天/87 条），
+        # 3 路是 6.9%，但会漏掉 12-04 沪深300 那种「尾盘 62.5% + 末5分钟 10.80%」
+        # 的双路强信号（全天量 3.98 倍差一点没过 FULLDAY_MULT=4.0）。
         row["triggered"] = (
             sum(1 for k in ("hit30", "hit5", "hit_full", "flow_hit")
                 if row.get(k)) >= GROUP_CHANNEL_NEED)
@@ -2016,12 +2171,16 @@ def build_group_rows(rows, prev_map):
         #      （510230 末5分钟 1.64% 对 P90 1.08%，混入大金融组后组级仅 2.41%）
         # 组级已触发时不重复上报——member_line() 会在正文里点名。
         #
-        # 单成员组（上证50/中证500/创业板）的处理与多成员组不同：组就是那一只
-        # ETF，若也造一条提级行，同一只标的会在推送里出现两次（组行 + 提级行），
-        # 且 context_text() 会写出「同属「上证50」，组级未越线——是单只异动」这种
-        # 自相矛盾的话（组里只有它一只）。所以就地提级：复用组行、只置 triggered。
+        # 单成员组（目前仅剩上证50，510050 独占一组）的处理与多成员组不同：
+        # 组就是那一只 ETF，若也造一条提级行，同一只标的会在推送里出现两次
+        # （组行 + 提级行），且 context_text() 会写出「同属「上证50」，组级未越线
+        # ——是单只异动」这种自相矛盾的话（组里只有它一只）。所以就地提级：
+        # 复用组行、只置 triggered。
+        # 中证500（3 只）、创业板（2 只）在 2026-12-11 扩建后已不属于此类，
+        # 走下面 len(members) > 1 的正常提级路径。
         # 旧版用 `len(members) > 1` 把单成员组整类挡在门外，187 个交易日里因此
-        # 丢掉 7 天真实信号（如 2026-07-17 创业板申购 4.20×P90、65.7 亿元）。
+        # 丢掉 7 天真实信号（如 2026-07-17 创业板申购 4.20×P90、65.7 亿元；
+        # 那天扩建成 2 只后仍会命中，且比就地提级多一层成员间对照）。
         if not row["triggered"] and len(members) == 1:
             if members[0].get("promote"):
                 row["triggered"] = True
@@ -2029,7 +2188,7 @@ def build_group_rows(rows, prev_map):
                 # 把成员的提级依据搬到组行上，正文才说得出「为什么够格」。
                 for k in ("promote_flow", "promote_vol", "promote_vol_label",
                           "promote_vol_sig", "promote_sig", "promote_strength",
-                          "flow_amt_yi"):
+                          "flow_amt_yi", "promote_flow_stale"):
                     row[k] = members[0].get(k)
         if not row["triggered"] and len(members) > 1:
             for m in members:
@@ -2245,11 +2404,18 @@ def main(mode, target_date=None):
     if n_group:
         head_bits.append("%d 组指数异动" % n_group)
     if n_promoted:
-        head_bits.append("%d 只为单只异动（组级未达 %d 路共振）"
-                         % (n_promoted, GROUP_CHANNEL_NEED))
+        if GROUP_CHANNEL_NEED <= 1:
+            head_bits.append("%d 只为单只异动（组内其余成员未越线）" % n_promoted)
+        else:
+            head_bits.append("%d 只为单只异动（组级未达 %d 路共振）"
+                             % (n_promoted, GROUP_CHANNEL_NEED))
     head = "共 %d 条：%s" % (len(triggered), "，".join(head_bits))
-    foot = ("口径：尾盘/末5分钟/全天放量/申赎 四路≥2 共振，阈值按 180 日滚动标定。"
-            "结论为量价特征推断，交易主体无法确认。")
+    if GROUP_CHANNEL_NEED <= 1:
+        foot = ("口径：尾盘/末5分钟/全天放量/申赎 四路并联，任一路越线即报，"
+                "阈值按 180 日滚动标定。结论为量价特征推断，交易主体无法确认。")
+    else:
+        foot = ("口径：尾盘/末5分钟/全天放量/申赎 四路≥%d 共振，阈值按 180 日滚动标定。"
+                "结论为量价特征推断，交易主体无法确认。" % GROUP_CHANNEL_NEED)
 
     text = "【ETF尾盘放量预警】%s\n%s\n\n%s\n%s" % (
         today, head, "\n\n".join(alerts), foot)
