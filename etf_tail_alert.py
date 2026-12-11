@@ -19,7 +19,8 @@
   改成「至少 2 路」→ 46/188 = 24.5%，总 87 条、单日峰 6 条，且 4 个强样本全中、
   2 个弱样本全挡。要求 3 路则降到 6.9%，会漏掉 12-04 沪深300 那种
   「尾盘 62.5% + 末5分钟 10.80%」的双路强信号（全天量 3.98 倍差一点没过 4.0）。
-  更进一步的「广度补位 / 单成员组抬高门槛」尚未接入，常量见下方 NOT_WIRED 段。
+  在这之后又接入「单成员组就地提级」（见下方第五路），实测为
+  49/188 = 26.1%、总 95 条、单日峰 6 条，强样本仍 4/4、弱样本仍 0/2。
 第五路·单只提级（解决组级聚合的稀释问题）：
   组级击败信号的方式有两种：把方向相反的量加在一起，以及按规模摊薄。
   尾盘/全天两条通路按成交量加权，同向的量只会累积，不会互相抵消，无需提级；
@@ -43,14 +44,19 @@
    （promoted_from 现在只承载「来自哪个组」），属结构性改动，本次未动。
    若只想要「每组只留最强一只」，回放实测 87 → 72 条、推送天数不变（46/188）。
   组级已触发时不重复提级——正文的 member_line() 会点名。
-  单成员组不做提级：组就是那只 ETF，提级只会和组行自我重复。
-  （代码里**没有**单独的 solo 通路，单成员组与多成员组共用同一套四路共振判定；
-    「单成员组抬高门槛」的 SOLO_SIG / SOLO_YI 仍属未接入，见 NOT_WIRED 段。）
+  单成员组（上证50/中证500/创业板）就地提级：组就是那只 ETF，另造一行会让
+  同一标的出现两次，故直接复用组行、只置 solo_promote=True（见 build_group_rows
+  的 triggered 段）。旧版 len(members) > 1 把这类组整片挡在门外，187 个交易日
+  因此丢掉 7 天真实信号。
 
 日志说明：按 (date, code) 整表去重后重写，同一天重复运行不会产生第二份记录。
           旧版无条件 append，2026-12-09 被写了两遍（26 行）无法核对。
 
-  - 所有阈值按 ROLL_DAYS=180 个交易日滚动重算，不再写死常态期常量
+  - median / p90 / 30 分钟组级占比按 ROLL_DAYS=180 个交易日滚动重算
+  - p90_5（末5分钟）与组级 flow_p90 仍用 ETFS 常量兜底，**不滚动**：
+    30 分钟线算不出末5分钟占比，5 分钟线历史样本不足 ROLL_MIN_DAYS
+    （实测只有 6~7 个交易日），硬要滚动反而会把阈值算飞。
+    正文里凡引用这两者的倍数，标注为参考值。
   - 触发时输出：ETF、成立的通路、当日/尾盘涨跌、盘口深度、单日份额变动
   - 未触发：不输出、不推送
 份额说明：一律以东财官方日度份额（RPT_FUND_ETF_SHARECHANGE）为准。
@@ -452,28 +458,6 @@ FLOW_TRIGGER_MULT = 1.0  # 申赎比例 >= 自身 180 日 P90 * 此倍数，即�
 # 【已接入】组级触发所需的共振通路条数（见 build_group_rows 的 triggered 段）
 GROUP_CHANNEL_NEED = 2
 
-# ---------------------------------------------------------------------------
-# NOT_WIRED：下面这组常量是「广度补位 / 单成员组抬高门槛」的参数，回放已验证
-# 能进一步压频率，但对应判定逻辑**尚未写进 build_group_rows()**，目前没有
-# 任何代码读取它们。
-#
-# 为什么单独圈出来：这些常量留着「看起来配置齐全」，实际改了完全不生效，
-# 极易让人以为调参就等于改行为（此前正因如此，改完常量跑回放发现输出
-# 一模一样）。接入时请一次性改写 build_group_rows()，并把本段注释同步删掉。
-# ---------------------------------------------------------------------------
-TAIL_MULT = 1.5  # 【未接入】尾盘占比 >= 自身 P90 * 1.5
-M5_MULT = 1.0  # 【未接入】末5分钟占比 >= 自身 P90_5 * 1.0
-FLOW_MULT = 1.5  # 【未接入】组级申赎 >= 组级 P90 * 1.5
-FLOW_AMT_YI_NOT_WIRED = 50.0  # 【未接入】组级申赎金额下限（亿元）
-# 广度补位：组级通路不够数时，看「组内有多少只成员各自异动」。
-# 金额门是必须的：510330/159919 平时成交才几亿，越过 1.5×P90 只要十几亿，
-# 没有金额门时沪深300 一家独占 20 个推送日（几亿元的日常波动被当成板块异动）。
-BREADTH_MIN_YI = 20.0  # 【未接入】参与广度计数的成员，自身当天成交金额下限（亿元）
-BREADTH_VOL_SIG = 1.5  # 【未接入】成员尾盘/末5分钟占比 >= 自身 P90 * 1.5 计入广度
-BREADTH_FLOW_SIG = 3.0  # 【未接入】成员申赎 >= 自身 P90 * 3.0 计入广度
-# 单成员组（上证50/中证500/创业板）：没有广度可用，只能整体抬高门槛。
-SOLO_SIG = 3.0  # 【未接入】最强通路的倍数下限
-SOLO_YI = 50.0  # 【未接入】组级申赎金额下限（亿元）
 BOOK_HIT_RATIO = 1.5  # 收盘买5/卖5 挂单量比 ≥ 此值视为买盘深度显著占优
 FULLDAY_MULT = 4.0  # 全天成交量 >= 自身中位 * 此倍数，视为全天放量
 # 全天放量通路里，尾盘占比相对自身中位的最低容忍度。
@@ -494,14 +478,15 @@ FULLDAY_TAIL_FLOOR = 0.85
 #     取并集后，实测 40 个交易日里 39 天都有标的越线，等于天天推送。
 #     （曾用「取最强通路倍数」的方案，阈值提到 2.5× 仍 39/40 天触发，已废弃。）
 #   - 只看金额：等于退回绝对金额门槛，小规模标的永远没资格。
-# 3.0 与 50 亿的组合经 187 个交易日（2026-03-10~2026-12-10）回测：
-# 全口径（组级+广度+solo+提级）合计 48 条、35 个推送日（18.7%）、单日最多 3 条，
-# 且 12-10 的 588080 入选、510230（1.37% 但金额仅 0.11 亿）被正确挡掉。
+# 3.0 与 50 亿的组合经 188 个交易日（2026-03-10~2026-12-10）回放：
+# 本文件当前的**真实频率是 49/188 = 26.1%、总 95 条、单日峰 6 条**
+# （2 路共振的组级 + 单成员组就地提级 + 单只提级全部生效）。
+# 4 个强样本全中、2 个弱样本全挡；12-10 的 588080 入选、
+# 510230（1.37% 但金额仅 0.11 亿）被金额门正确挡掉。
 #
-# 注意：上面这组 48 条 / 18.7% 是「组级共振 + 广度 + solo + 提级」全套逻辑
-# 同时生效时的结果，而这套共振/广度/solo 目前**并未接入** build_group_rows()。
-# 也就是说，本文件当前的真实频率是 125/188 = 66.5%（组级任一路即触发 + 提级），
-# 提级这一路单独带来的增量很小（283 条里只有 4 条来自提级）。
+# （历史上「组级共振 + 广度补位 + solo 抬高门槛」全套跑出过 48 条 / 35 天 / 18.7%，
+#  但那套广度与 solo 抬高门槛并未接入；现在接入的是「就地提级」这个更轻的版本，
+#  因为它不会把同一指数的一次异动拆成 3~4 条单只行。）
 PROMOTE_FLOW_SIG = 3.0
 PROMOTE_FLOW_YI = 50.0
 # 成员级「量能」提级：组级未触发时，组内单只的尾盘/末5分钟占比
@@ -524,6 +509,9 @@ PROMOTE_VOL_YI = 80.0
 PROMOTE_VOL_FULL_MULT = 2.0
 ROLL_DAYS = 180  # 滚动标定窗口（交易日），与 180 日标定口径一致
 ROLL_MIN_DAYS = 30  # 滚动标定最少样本天数，不足则退回常量兜底值
+# 尾盘「算不算动了」的 tick 余量，见 _flat_threshold() 的说明：
+# <1 让恰好 1 个报价单位（0.001 元）的涨跌两边都判为「有方向」。
+TICK_MARGIN = 0.95
 TRADING_LOOKBACK_DAYS = 10  # 回补最近交易日时向前探测的天数上限
 # 各 ETF 在 2026-09-30 的份额（按三季报期末资产净值 / 期末份额净值计算）
 BASE_SHARES = {
@@ -848,18 +836,57 @@ def share_delta_yi(row, prev):
         return None
 
 
+def _flat_threshold(price, tail_chg=None):
+    """尾盘涨跌「算不算动了」的最小阈值（%），单位是「一个报价单位 ticks」。
+
+    固定 0.05% 对 1 元附近的标的过严：ETF 最小报价单位是 0.001 元，
+    单价 0.90 元跳 1 个 tick 就是 0.11%，1 元附近是 0.07~0.10%——
+    正常横盘里一两次随机跳价就够触发「买盘/卖盘占优」，
+    而 9 元的标的跳 1 个 tick 只有 0.011%，同样的 0.05% 又很难达到。
+    所以阈值取「一个报价单位」与 0.05% 里较大的那个，
+    让不同价位的标的都在「至少动了 1 个 tick」这个共同口径上比较。
+
+    **分母必须用 14:30 的基准价，不能用收盘价。**
+    tail_chg = (close - base) / base * 100，是相对 base 的涨幅；
+    若 thr 用 close 当分母，涨 1 tick 时分母偏大 → tick% 被算小 → 过线；
+    跌 1 tick 时分母偏小 → tick% 被算大 → 不过线。实测 0.999 元标的：
+      涨 1 tick tail=+0.10010% vs thr(close=1.000)=0.10000 → 算动
+      跌 1 tick tail=-0.10010% vs thr(close=0.998)=0.10020 → 不算
+    同样的 1 个 tick，涨跌判定相反。故由 tail_chg 反解 base = close/(1+tail/100)
+    再用它算 tick 占比，涨跌两边恢复对称。
+
+    TICK_MARGIN=0.95 是给「1 个 tick 也是动」留的余量：
+    ETF 报价恒为 0.001 的整数倍，0 个 tick 的变动恒为 0%，任何
+    margin>0 都不会把「没动」误判成「动了」；margin<1 则让恰好 1 tick
+    的涨跌都算动（margin=1 时两边都刚好卡在边界外，沦为「1 tick 不算动」）。
+
+    188 个交易日实测：只有单价 < 2 元的 5 只标的受影响，
+    2618 条成员日记录里有 115 条（4.4%）会从「有方向」改判为「方向不明」；
+    若一律抬到 0.15%，则要翻掉 782 条（29.9%），明显过度。
+    改用基准价 + 0.95 后，312 条已推送行里只有 1 条结论发生变化
+    （2026-09-30 科创50：大额换手 → 尾盘打压）。
+    """
+    if not price:
+        return 0.05
+    base = price
+    if tail_chg is not None and (1 + tail_chg / 100.0) > 0:
+        base = price / (1 + tail_chg / 100.0)
+    return max(0.05, 0.001 / base * 100 * TICK_MARGIN)
+
+
 def infer_conclusion(row, group_count, delta):
     """基于尾盘方向、放量倍数、同指数联动、份额变化做量价特征推断。"""
     tail = row["tail_chg"]
     day = row["day_chg"]
+    thr = _flat_threshold(row.get("price"), tail)
     if tail is None:
         action = "尾盘大额成交（方向未知）"
-    elif tail > 0.05:
+    elif tail > thr:
         if day is not None and day < 0:
             action = "尾盘承接迹象（买盘占优，交易主体未确认）"
         else:
             action = "尾盘买盘占优（大额买入迹象，交易主体未确认）"
-    elif tail < -0.05:
+    elif tail < -thr:
         if day is not None and day < 0:
             action = "尾盘打压迹象（卖盘占优，交易主体未确认）"
         else:
@@ -1177,121 +1204,59 @@ def verdict_text(row, md=True):
 
 
 def reason_text(row, md=True):
-    """触发原因的白话解释：说清「哪条线越过阈值、越了多少」。
+    """触发原因：只写「通路 + 实测值 + P90 倍数」。
 
-    旧版只有 `全天放量 3.2×`、`末5分钟 1.64%（P90 1.1%）` 这类裸标签，
-    读者无法判断这个数字算不算异常，必须自己去比 P90。
-    这里把基准与倍数一并写出，并把「提级」这个内部概念翻译成含义。
+    卡片上同一笔申赎原本出现三遍——这里写「组级申赎 +5.20%（P90 4.57%，
+    1.14×），约 46 亿元」，量价行再写「申购 +5.20%（约46亿）」，份额行又写
+    「+5.20%」。三处同数字不同标签，读者的第一反应是「今天有三笔申购？」。
+    现在分工：本函数只说**哪条通路越线、越了多少**，方向与金额统一由
+    build_md_line() 的量价行给出，份额行只留总份额与折溢价。
 
-    注意去重：hit5 与 promote_vol 可能指向同一条「末5分钟」通路
-    （510230 即是），两段都写会让同一组数字重复出现两次。
-    已由组级四路写过的通路，提级段不再重复，只补「单只够格」这个信息。
+    去重规则保留：hit5 与 promote_vol 可能指向同一条「末5分钟」通路
+    （510230 即是），已由命中段写过的通路，提级段不再重复。
     """
     bits = []
     seg5 = seg30 = None
     if row.get("hit_full"):
-        bits.append("全天成交为近180日中位 %.1f×" % row["full_mult"])
+        bits.append("放量 %.1f×" % row["full_mult"])
     if row.get("hit30"):
         p90 = row.get("p90") or 0
-        mult = (row["ratio"] / p90) if p90 else None
-        seg = "尾盘30分钟占全天 %.1f%%" % row["ratio"]
+        seg = "尾盘 %.1f%%" % row["ratio"]
         if p90:
-            seg += "（P90 %.1f%%）" % p90
-        if mult:
-            seg += "，%.2f×" % mult
+            seg += "（%.1f×P90）" % (row["ratio"] / p90)
         seg30 = seg
         bits.append(seg)
     if row.get("hit5"):
         p90_5 = row.get("p90_5") or 0
-        mult = (row["ratio5"] / p90_5) if p90_5 else None
-        seg = "末5分钟占全天 %.2f%%" % row["ratio5"]
+        seg = "末5m %.2f%%" % row["ratio5"]
         if p90_5:
-            seg += "（P90 %.1f%%）" % p90_5
-        if mult:
-            seg += "，%.2f×" % mult
+            seg += "（%.1f×P90）" % (row["ratio5"] / p90_5)
         seg5 = seg
         bits.append(seg)
-    if row.get("flow_hit"):
-        # 申赎越线时也必须给出理由。漏掉这一支时 triggered 为真、
-        # bits 却为空，整行「触发」会消失（2026-11-03 上证50 即如此），
-        # 读者只看到一串量价数字，完全不知道为什么会收到这条。
-        #
-        # 标签要分「组级」与「单只」：提级行上的 flow_hit 是**成员自己**的命中，
-        # 不是组级聚合值。旧版一律写「组级申赎」，于是 12-10 的 588080 一行里
-        # 出现「组级申赎 +7.53% ｜ 单只申赎 7.53%」——同一个数字贴了两个标签，
-        # 读者会以为是两件事在同时发生。
-        #
-        # 份额必然滞后于行情：东财官方份额在收盘后十几分钟内还没发布，
-        # share_at() 会回退到最近一个不早于今天的记录，实盘里 79% 的交易日
-        # 拿到的都是 T-1 数据（2026-12-10 那笔 63 亿申购其实发生在 12-09）。
-        # 不标注的话，读者会把昨天的申赎当成今天的尾盘行为，进而相信
-        # 「尾盘放量 + 申购」是同一笔资金——而它根本不是同一天的事。
-        lag = bool(row.get("share_date") and row.get("date")
-                   and row["share_date"] != row["date"])
-        seg = "%s申赎%s %+.2f%%" % (
-            "单只" if row.get("promoted_from") else "组级",
-            ("（%s 数据，非当日）" % row["share_date"][5:]) if lag else "",
-            row.get("flow_pct") or 0)
-        if row.get("flow_p90"):
-            seg += "（P90 %.2f%%" % row["flow_p90"]
-            if row.get("flow_pct") and row["flow_p90"]:
-                seg += "，%.2f×" % (abs(row["flow_pct"]) / row["flow_p90"])
-            seg += "）"
-        amt = row.get("flow_amt_yi")
-        if amt and amt >= 0.5:
-            seg += "，约 %.0f 亿元" % amt
-        bits.append(seg)
-    if row.get("promoted_from") or row.get("solo_promote"):
-        # 提级行：组级没触发，是单只自己够格。必须把这个前提讲明，
-        # 否则读者会以为整组/整个板块都在异动。
-        #
-        # 单成员组（solo_promote）走这里但不带 promoted_from：它就是组行本身，
-        # 提级依据需要照常写出，否则读者只看到一个没解释的「组级申赎」数字。
-        #
-        # 申赎通路已在上面按「单只申赎」写过（flow_hit 对提级行就是成员命中），
-        # 这里不再重复一遍同样的数字，只补「够格提级」这个额外信息：
-        # 命中 P90 只是越线，达到提级门槛（显著性 × 金额）才是真的够分量。
-        pf = row.get("promote_flow")
-        already_flow = bool(row.get("flow_hit"))
-        if pf and already_flow:
-            # 数字上面已经写过，这里只补一句「够分量」，避免同一串数字出现两次。
-            amt = row.get("flow_amt_yi")
-            if row.get("solo_promote"):
-                # 单成员组：这一只就是整组，没有「组级/单只」两层之分。
-                # 写「已足够单只提级」会让人以为还有别的成员被摊薄了。
-                note = "本组仅一只成分，直接判定"
-            else:
-                note = "已足够单只提级"
-            if amt and amt >= 0.5:
-                note += "（约 %.0f 亿元，门槛 %.0f 亿）" % (amt, PROMOTE_FLOW_YI)
-            bits.append(note)
-        elif pf:
-            seg = "单只申赎 %.2f%%" % (row.get("flow_pct") or 0)
-            if row.get("flow_p90"):
-                seg += "（自身 P90 %.2f%%" % row["flow_p90"]
-                if row.get("promote_sig"):
-                    seg += "，%.1f×" % row["promote_sig"]
-                seg += "）"
-            amt = row.get("flow_amt_yi")
-            if amt and amt >= 0.5:
-                seg += "，约 %.0f 亿元" % amt
-            bits.append(seg)
-        if row.get("promote_vol"):
-            label = row.get("promote_vol_label") or "量能"
-            sig = row.get("promote_vol_sig")
-            # 同一通路已在上面写全了数值，此处不再重复一句「同样越线」——
-            # context_text() 已经交代了「组级没达标、是单只的事」。
-            already = (label == "末5分钟" and seg5) or (
-                label == "尾盘占比" and seg30)
-            if not already:
-                if row.get("promote_flow"):
-                    bits.append("%s亦达 %.2f×P90" % (label, sig) if sig
-                                else label + "亦越线")
-                else:
-                    seg = "单只%s异动" % label
-                    if sig:
-                        seg += "，%.2f×P90" % sig
-                    bits.append(seg)
+
+    # 申赎：无论是组级越线还是单只提级，这里都只给倍数。
+    # 方向、百分比、亿元金额统一落到量价行的高亮标签，避免三处重复。
+    if row.get("flow_hit") or row.get("promote_flow"):
+        pct = row.get("flow_pct")
+        fp90 = row.get("flow_p90")
+        sig = None
+        if pct is not None and fp90:
+            sig = abs(pct) / fp90
+        elif row.get("promote_sig"):
+            sig = row["promote_sig"]
+        tag = ("申赎 %.1f×P90" % sig) if sig else "申赎异动"
+        bits.append(tag)
+
+    # 单只量能提级：命中段没写过这条通路时才补一句
+    if (row.get("promoted_from") or row.get("solo_promote")) and row.get("promote_vol"):
+        label = row.get("promote_vol_label") or "量能"
+        sig = row.get("promote_vol_sig")
+        already = (label == "末5分钟" and seg5) or (label == "尾盘占比" and seg30)
+        if not already:
+            short = "末5m" if label == "末5分钟" else "尾盘"
+            bits.append(("%s %.1f×P90" % (short, sig)) if sig
+                        else "单只量能异动")
+
     if not bits:
         return ""
     if not md:
@@ -1299,36 +1264,62 @@ def reason_text(row, md=True):
     return "**触发**　" + " ｜ ".join(bits)
 
 
-def context_text(row, md=True):
-    """组级/成员参照：说明「这是一只的事，还是整个板块的事」。
 
-    提级行由构造方式决定必然存在这个疑问——它之所以单独出现，
-    恰恰因为同组其它成员没跟上。不给对照，读者无法判断影响面。
+CHANNEL_KEYS = ("hit30", "hit5", "hit_full", "flow_hit")
+CHANNEL_NAMES = {"hit30": "尾盘", "hit5": "末5m",
+                 "hit_full": "放量", "flow_hit": "申赎"}
+
+
+def group_channel_tail(row):
+    """组级「越了几路」的短语，供提级行做对照。
+
+    旧版固定写「未越线」，但 12-04 科创50 组级尾盘 23.8% 对 P90 19%
+    是越线的，只是四路里仅一路成立、没凑够 GROUP_CHANNEL_NEED —— 写
+    「未越线」既与数字矛盾，也没告诉读者差在哪。
+    """
+    keys = row.get("group_channels")
+    if keys is None:
+        # 老行/单成员组没有这个字段，退回旧措辞以免 KeyError
+        return " 未越线"
+    if not keys:
+        return " 未越线"
+    names = "、".join(CHANNEL_NAMES.get(k, k) for k in keys)
+    return " 仅 %d 路（%s），未达 %d 路共振" % (
+        len(keys), names, GROUP_CHANNEL_NEED)
+
+
+def context_text(row, md=True):
+    """上下文：组级对照 + 成员点名 + 组内对冲说明。
+
+    旧版写「同属「沪深300」，组级尾盘占比 30.2%（P90 31.5%），未越线
+    —— 是单只异动，不是板块整体」，一句话 40 多字，手机上一行放不下，
+    而且「未越线 —— 是单只异动」这层含义已由「组级 30.2%（P90 31.5%）」
+    的两个数字直接给出，不需要再用自然语言复述一遍。
     """
     bits = []
     if row.get("promoted_from"):
         gr = row.get("group_ratio")
         gp = row.get("group_p90")
         if gr is not None:
-            seg = "同属「%s」，组级尾盘占比 %.1f%%" % (row["promoted_from"], gr)
+            seg = "%s组级尾盘 %.1f%%" % (row["promoted_from"], gr)
             if gp:
-                seg += "（P90 %.1f%%）" % gp
-            seg += "，未越线 —— 是单只异动，不是板块整体"
+                seg += "（P90 %.0f%%）" % gp
+            seg += group_channel_tail(row)
+            if row.get("group_flow_pct") is not None and row.get("promote_flow"):
+                seg += "，组级申赎 %+.2f%%" % row["group_flow_pct"]
             bits.append(seg)
-        gflow = row.get("group_flow_pct")
-        if gflow is not None and row.get("promote_flow"):
-            bits.append("组级申赎 %+.2f%%（同组方向相抵）" % gflow)
     ml = member_line(row, md=md)
     if ml:
         bits.append(("成员 " + ml) if not md else ("**成员**　" + ml))
-    # 组内一进一出时，组级数字会显得「什么都没发生」，这是最容易误读的情形。
-    # 放在成员行之后，读者先看到具体谁在动，再看这句总结。
+    # 组内一进一出时组级数字会显得「什么都没发生」，这是最容易误读的情形。
+    # 放在成员行之后：读者先看到具体谁在动，再看这句总结。
     gf = group_flow_note(row)
     if gf:
         bits.append(gf)
     if not bits:
         return ""
     return "\n".join(bits)
+
 
 
 def build_line(row, prev, conclusion):
@@ -1370,43 +1361,106 @@ def build_line(row, prev, conclusion):
 
 
 def build_md_line(row, prev, conclusion):
-    """飞书卡片版：结论前置，再给触发依据，最后是量价与份额。"""
+    """飞书卡片 3 秒速读版：4 行之内说完，每个数字只出现一次。
+
+    第 1 行  标的 ｜ 结论 ｜ 强度        （组行只写组名，不再挂 4 个 6 位代码）
+    第 2 行  触发通路与 P90 倍数        （reason_text，只给倍数不给金额）
+    第 3 行  日涨跌 ・尾涨跌 ・盘口 ・申赎高亮(金额/数据日) ・显著折溢价
+    第 4 行  成员点名 / 组级对照 / 本轮累计（有才显示）
+
+    与旧版的差别：
+      - 总份额（如「505.2亿份」）不进卡片：收盘后判断趋势用不上它，
+        而它在「本轮累计」里已经隐含（那句就是相对 9-30 的份额变化）。
+      - 「近平价」不再占位：折溢价只有 >= 0.10% 才值得看，否则省略。
+      - 盘口「中性」不再写出来，只留数字。
+    """
     row = dict(row)
     row["conclusion"] = conclusion
-    parts = [head_text(row, md=True)]
-    vd = verdict_text(row, md=True)
-    if vd:
-        parts.append(vd)
+
+    # 1 ── 标题 ｜ 结论 ｜ 强度
+    if row.get("members"):
+        title = row["code"]              # 「沪深300」，成员在末行点名
+    else:
+        title = "%s %s" % (row["code"], row["name"])
+    title_md = "**%s**" % title
+    pct = row.get("flow_pct")
+    if pct is not None and abs(pct) >= FLOW_ALERT_PCT:
+        title_md = (RED if pct > 0 else GREEN) % title_md
+
+    action, _, conf = (conclusion or "").partition("｜信号强度：")
+    conf = (conf or "").strip()
+    # infer_conclusion() 的动作名带「（交易主体未确认）」这类免责后缀，
+    # 每条都写会重复四五次；页脚统一声明一次即可。
+    action = action.split("（", 1)[0]
+    # 「尾盘承接迹象」→「尾盘承接」：卡片上「迹象」两个字纯占位。
+    action = action.replace("迹象", "")
+    if conf == "高":
+        badge = RED % "**高**"
+    elif conf == "低":
+        badge = GREEN % "**低**"
+    elif conf:
+        badge = "**%s**" % conf
+    else:
+        badge = "—"
+    parts = ["%s ｜ %s ｜ 强度 %s" % (title_md, action, badge)]
+
+    # 2 ── 触发通路
     rs = reason_text(row, md=True)
     if rs:
         parts.append(rs)
+
+    # 3 ── 量价 ・盘口 ・申赎 ・折溢价（合并成一行）
     metrics = []
-    if row["day_chg"] is not None:
-        metrics.append("当日 %+.2f%%" % row["day_chg"])
-    if row["tail_chg"] is not None:
-        metrics.append("尾盘半小时 %+.2f%%" % row["tail_chg"])
-    book = row.get("book")
-    if book and book.get("ratio") is not None:
-        br = book["ratio"]
-        tag = "买盘占优" if book.get("hit") else (
-            "卖盘占优" if br <= 1.0 / BOOK_HIT_RATIO else "中性")
-        metrics.append("盘口 %.2f %s" % (br, tag))
+    if row.get("day_chg") is not None:
+        metrics.append("日 %+.2f%%" % row["day_chg"])
+    if row.get("tail_chg") is not None:
+        metrics.append("尾 %+.2f%%" % row["tail_chg"])
+
+    book = row.get("book") or {}
+    br = book.get("ratio")
+    if br is not None:
+        tag = " 买优" if book.get("hit") else (
+            " 卖优" if br <= 1.0 / BOOK_HIT_RATIO else "")
+        metrics.append("盘口 %.2f%s" % (br, tag))
+
     fp = fmt_flow(row, md=True, force=True)
     if fp:
+        extras = []
         money = flow_money_text(row)
-        metrics.append(fp + ("" if not money else "（%s）" % money))
+        if money:
+            extras.append(money)
+        sd = row.get("share_date")
+        # 份额必然滞后：实盘 83.6% 的交易日拿到的是 T-1 数据。
+        # 不标出来，读者会把昨天的申赎当成今天的尾盘行为。
+        if sd and row.get("date") and sd != row["date"]:
+            extras.append(sd[5:])
+        metrics.append(fp + ("（%s）" % ",".join(extras) if extras else ""))
+
+    prem = row.get("premium")
+    if prem is not None:
+        if prem >= 0.10:
+            metrics.append("溢价 %.2f%%" % prem)
+        elif prem <= -0.10:
+            metrics.append("折价 %.2f%%" % abs(prem))
+
     if metrics:
         parts.append(" ・".join(metrics))
-    st = share_text(row, prev)
-    cum = cumulative_text(row)
-    parts.append(st + (" ・" + cum if cum else ""))
+
+    # 4 ── 上下文（组级对照 / 成员 / 本轮累计 / 缺数据）
+    sub = []
     ct = context_text(row, md=True)
     if ct:
-        for ln in ct.split("\n"):
-            parts.append(ln)
+        sub.extend(ct.split("\n"))
+    cum = cumulative_text(row)
+    if cum:
+        sub.append(cum.replace("本轮累计 ", "本轮 "))
     if row.get("missing"):
-        parts.append("缺数据 " + "/".join(row["missing"]))
+        sub.append("缺数据 " + "/".join(row["missing"]))
+    if sub:
+        parts.append(" ｜ ".join(sub))
+
     return "\n".join(parts)
+
 
 
 def append_log(rows, prev_map):
@@ -1525,8 +1579,8 @@ def push_feishu(text, markdown=None, title=None):
                          {"tag": "hr"},
                          {"tag": "note", "elements": [
                              {"tag": "plain_text",
-                              "content": "红=净申购　绿=净赎回　口径：尾盘占比/全天放量/"
-                                         "申赎比例三路并联，阈值按 180 日滚动标定"}]}],
+                              "content": "红=净申购　绿=净赎回　口径：尾盘/末5m/全天/"
+                                         "申赎 四路≥2 共振，阈值按 180 日滚动标定"}]}],
         }
         payload = {"msg_type": "interactive", "card": card}
         payload.update(extra)
@@ -1993,6 +2047,9 @@ def build_group_rows(rows, prev_map):
                 mm["group_p90"] = row.get("p90")
                 mm["group_full_mult"] = row.get("full_mult")
                 mm["group_flow_pct"] = row.get("flow_pct")
+                # 组级实际成立的通路：正文要说清「越线了但没凑够 2 路」，
+                # 否则「组级尾盘 23.8%（P90 19%）未越线」自相矛盾（12-04 科创50）。
+                mm["group_channels"] = [k for k in CHANNEL_KEYS if row.get(k)]
                 mm["triggered"] = True
                 p = prev_map.get(m["code"])
                 mm["prev"] = ({"shares": float(p["shares"]), "date": p["date"]}
@@ -2188,9 +2245,10 @@ def main(mode, target_date=None):
     if n_group:
         head_bits.append("%d 组指数异动" % n_group)
     if n_promoted:
-        head_bits.append("%d 只为单只异动（组级未越线）" % n_promoted)
+        head_bits.append("%d 只为单只异动（组级未达 %d 路共振）"
+                         % (n_promoted, GROUP_CHANNEL_NEED))
     head = "共 %d 条：%s" % (len(triggered), "，".join(head_bits))
-    foot = ("口径：尾盘占比/末5分钟/全天放量/申赎比例，阈值按 180 日滚动标定。"
+    foot = ("口径：尾盘/末5分钟/全天放量/申赎 四路≥2 共振，阈值按 180 日滚动标定。"
             "结论为量价特征推断，交易主体无法确认。")
 
     text = "【ETF尾盘放量预警】%s\n%s\n\n%s\n%s" % (
