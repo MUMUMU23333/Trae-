@@ -574,6 +574,9 @@ def rolling_calib(days, today, fallback):
         ratios.append(bs[-1]["volume"] / tot * 100)
     if len(ratios) < ROLL_MIN_DAYS:
         return fallback[0], fallback[1], fallback[2], len(ratios)
+    # p90_5 在这里**不**参与重算：本函数的 days 是 30 分钟线，算不出末5分钟占比。
+    # 它作为透传参数原样带出（由调用方用 5 分钟线另行标定），旧版直接写
+    # fallback[2] 是对的，但没有注释说明，读者会以为这里是遗漏。
     return (statistics.median(ratios), percentile(ratios, 0.9),
             fallback[2], len(ratios))
 
@@ -651,10 +654,12 @@ def analyze(etf, today):
     ratio = tail / total * 100
     median, p90, p90_5, calib_days = rolling_calib(days, today,
                                                    (median, p90, p90_5))
+    # 中位成交量必须和 rolling_calib 用同一个窗口（近 ROLL_DAYS 个交易日）。
+    # 旧版遍历 days 里所有历史日，而 days 来自 1500 根 30 分钟线（约 187 天），
+    # 比标定窗口多出 7 天；窗口口径不一致会让 full_mult 的分母与 P90 的分母
+    # 不是同一批样本，边界上出现「尾盘越线、全天放量却不达标」的漂移。
     past_totals = []
-    for d in sorted(days):
-        if d >= today:
-            break
+    for d in sorted(d for d in days if d < today)[-ROLL_DAYS:]:
         bs = sorted(days[d], key=lambda x: x["dt"])
         if len(bs) < 5:
             continue
@@ -1215,8 +1220,17 @@ def reason_text(row, md=True):
         # 不是组级聚合值。旧版一律写「组级申赎」，于是 12-10 的 588080 一行里
         # 出现「组级申赎 +7.53% ｜ 单只申赎 7.53%」——同一个数字贴了两个标签，
         # 读者会以为是两件事在同时发生。
-        seg = "%s申赎 %+.2f%%" % (
+        #
+        # 份额必然滞后于行情：东财官方份额在收盘后十几分钟内还没发布，
+        # share_at() 会回退到最近一个不早于今天的记录，实盘里 79% 的交易日
+        # 拿到的都是 T-1 数据（2026-12-10 那笔 63 亿申购其实发生在 12-09）。
+        # 不标注的话，读者会把昨天的申赎当成今天的尾盘行为，进而相信
+        # 「尾盘放量 + 申购」是同一笔资金——而它根本不是同一天的事。
+        lag = bool(row.get("share_date") and row.get("date")
+                   and row["share_date"] != row["date"])
+        seg = "%s申赎%s %+.2f%%" % (
             "单只" if row.get("promoted_from") else "组级",
+            ("（%s 数据，非当日）" % row["share_date"][5:]) if lag else "",
             row.get("flow_pct") or 0)
         if row.get("flow_p90"):
             seg += "（P90 %.2f%%" % row["flow_p90"]
@@ -1227,9 +1241,12 @@ def reason_text(row, md=True):
         if amt and amt >= 0.5:
             seg += "，约 %.0f 亿元" % amt
         bits.append(seg)
-    if row.get("promoted_from"):
+    if row.get("promoted_from") or row.get("solo_promote"):
         # 提级行：组级没触发，是单只自己够格。必须把这个前提讲明，
         # 否则读者会以为整组/整个板块都在异动。
+        #
+        # 单成员组（solo_promote）走这里但不带 promoted_from：它就是组行本身，
+        # 提级依据需要照常写出，否则读者只看到一个没解释的「组级申赎」数字。
         #
         # 申赎通路已在上面按「单只申赎」写过（flow_hit 对提级行就是成员命中），
         # 这里不再重复一遍同样的数字，只补「够格提级」这个额外信息：
@@ -1239,7 +1256,12 @@ def reason_text(row, md=True):
         if pf and already_flow:
             # 数字上面已经写过，这里只补一句「够分量」，避免同一串数字出现两次。
             amt = row.get("flow_amt_yi")
-            note = "已足够单只提级"
+            if row.get("solo_promote"):
+                # 单成员组：这一只就是整组，没有「组级/单只」两层之分。
+                # 写「已足够单只提级」会让人以为还有别的成员被摊薄了。
+                note = "本组仅一只成分，直接判定"
+            else:
+                note = "已足够单只提级"
             if amt and amt >= 0.5:
                 note += "（约 %.0f 亿元，门槛 %.0f 亿）" % (amt, PROMOTE_FLOW_YI)
             bits.append(note)
@@ -1939,7 +1961,22 @@ def build_group_rows(rows, prev_map):
         #   2) 量能按成交量加权，大体量成员会把小体量成员的占比拉回中位
         #      （510230 末5分钟 1.64% 对 P90 1.08%，混入大金融组后组级仅 2.41%）
         # 组级已触发时不重复上报——member_line() 会在正文里点名。
-        # 单成员组不提级：组就是那只 ETF，提级只会和组行自我重复。
+        #
+        # 单成员组（上证50/中证500/创业板）的处理与多成员组不同：组就是那一只
+        # ETF，若也造一条提级行，同一只标的会在推送里出现两次（组行 + 提级行），
+        # 且 context_text() 会写出「同属「上证50」，组级未越线——是单只异动」这种
+        # 自相矛盾的话（组里只有它一只）。所以就地提级：复用组行、只置 triggered。
+        # 旧版用 `len(members) > 1` 把单成员组整类挡在门外，187 个交易日里因此
+        # 丢掉 7 天真实信号（如 2026-07-17 创业板申购 4.20×P90、65.7 亿元）。
+        if not row["triggered"] and len(members) == 1:
+            if members[0].get("promote"):
+                row["triggered"] = True
+                row["solo_promote"] = True
+                # 把成员的提级依据搬到组行上，正文才说得出「为什么够格」。
+                for k in ("promote_flow", "promote_vol", "promote_vol_label",
+                          "promote_vol_sig", "promote_sig", "promote_strength",
+                          "flow_amt_yi"):
+                    row[k] = members[0].get(k)
         if not row["triggered"] and len(members) > 1:
             for m in members:
                 if not m.get("promote"):
