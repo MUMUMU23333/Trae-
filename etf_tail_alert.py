@@ -202,10 +202,14 @@ def parse_tencent_bars(block, key):
         raw = str(item[0])  # 202612011500
         dt = "%s-%s-%s %s:%s" % (raw[0:4], raw[4:6], raw[6:8],
                                  raw[8:10], raw[10:12])
+        close_p = float(item[2])
+        vol = float(item[5])
         bars.append({
             "dt": dt,
-            "close": float(item[2]),
-            "volume": float(item[5]),
+            "close": close_p,
+            "volume": vol,
+            # 腾讯分钟K线 volume 单位为「手」（1手=100份）
+            "amount": vol * 100.0 * close_p,
         })
     return bars
 
@@ -231,15 +235,21 @@ def fetch_sina_bars(secid, minutes):
         "ma": "no", "datalen": datalen}, retries=2)
     bars = []
     for item in data or []:
+        close_p = float(item["close"])
+        vol = float(item["volume"])
         bars.append({
             "dt": item["day"],
-            "close": float(item["close"]),
-            "volume": float(item["volume"]),
+            "close": close_p,
+            "volume": vol,
+            # 新浪分钟K线 volume 单位为「股/份」
+            "amount": vol * close_p,
         })
     return bars
 
 
 def fetch_eastmoney_bars(secid, minutes):
+    # 30 分钟线需覆盖 180 个交易日（约 1440 根），与新浪口径一致
+    lmt = "1500" if minutes == 30 else "300"
     params = {
         "secid": secid,
         "fields1": "f1,f2,f3",
@@ -248,7 +258,7 @@ def fetch_eastmoney_bars(secid, minutes):
         "fqt": "0",
         "beg": "0",
         "end": "20500101",
-        "lmt": "300",
+        "lmt": lmt,
     }
     resp = request_json(KLINE_URL, params)
     data = resp.get("data") or {}
@@ -261,6 +271,7 @@ def fetch_eastmoney_bars(secid, minutes):
             "dt": p[0],
             "close": float(p[2]),
             "volume": float(p[5]),
+            "amount": float(p[6]),
         })
     return bars
 
@@ -296,9 +307,41 @@ def fetch_30min(secid):
     return fetch_min(secid, 30)
 
 
-def fetch_share(secid, code):
-    """返回 (最新价, 总份额份数, 折溢价率%)。"""
-    price, shares, premium = None, None, None
+def _parse_tencent_quote(secid):
+    """一次请求同时提取腾讯实时价/总份额/IOPV 与五档盘口，避免重复拉取。"""
+    resp = SESSION.get(TENCENT_QUOTE_URL % market_symbol(secid), timeout=8)
+    resp.encoding = "gbk"
+    parts = resp.text.split('"')[1].split("~")
+    tprice = float(parts[3])
+    tshares = float(parts[72])
+    iopv = float(parts[78]) if parts[78] else 0.0
+    buy5 = 0.0
+    sell5 = 0.0
+    for i in (10, 12, 14, 16, 18):
+        try:
+            buy5 += float(parts[i])
+        except Exception:
+            pass
+    for i in (20, 22, 24, 26, 28):
+        try:
+            sell5 += float(parts[i])
+        except Exception:
+            pass
+    book = None
+    if buy5 > 0 or sell5 > 0:
+        ratio = buy5 / sell5 if sell5 > 0 else None
+        book = {
+            "buy5": buy5,
+            "sell5": sell5,
+            "ratio": ratio,
+            "hit": ratio is not None and ratio >= BOOK_HIT_RATIO,
+        }
+    return tprice, tshares, iopv, book
+
+
+def fetch_share(secid, code, return_book=False):
+    """返回 (最新价, 总份额份数, 折溢价率%)；return_book=True 时附带五档盘口。"""
+    price, shares, premium, book = None, None, None, None
     try:
         d = request_json(QUOTE_URL, {"secid": secid, "fields": "f43,f84"},
                          retries=1).get("data") or {}
@@ -307,12 +350,7 @@ def fetch_share(secid, code):
     except Exception:
         pass
     try:
-        resp = SESSION.get(TENCENT_QUOTE_URL % market_symbol(secid), timeout=8)
-        resp.encoding = "gbk"
-        parts = resp.text.split('"')[1].split("~")
-        tprice = float(parts[3])
-        tshares = float(parts[72])
-        iopv = float(parts[78]) if parts[78] else 0.0
+        tprice, tshares, iopv, book = _parse_tencent_quote(secid)
         if price is None:
             price = tprice
         if shares is None or shares <= 0:
@@ -321,9 +359,11 @@ def fetch_share(secid, code):
             premium = (tprice - iopv) / iopv * 100
     except Exception:
         pass
-    if shares and shares > 0:
-        return price, shares, premium
-    return price, None, premium
+    if not (shares and shares > 0):
+        shares = None
+    if return_book:
+        return price, shares, premium, book
+    return price, shares, premium
 
 
 def fetch_share_hist(code, pages=1):
@@ -565,6 +605,9 @@ BASE_SHARES = {
     "588080": 29068331008,
     "159915": 20615169245,
     "159952": 6058284929,
+    "512880": 56632291482,
+    "512800": 11669079906,
+    "510230": 672808035,
 }
 
 
@@ -620,7 +663,8 @@ def _promote_flow(flow_pct, flow_p90, flow_amt_yi):
     return (sig >= PROMOTE_FLOW_SIG and amt >= PROMOTE_FLOW_YI), sig
 
 
-def _promote_vol(ratio, p90, ratio5, p90_5, full_mult=None, amt_yi=None):
+def _promote_vol(ratio, p90, ratio5, p90_5, full_mult=None, amt_yi=None,
+                 turnover_yi=None):
     """单只「量能」是否够格单独提级：尾盘占比或末5分钟占比明显越过自身 P90。
 
     与 _promote_flow 并列，解决同一类问题：组级按成交量加权，
@@ -629,11 +673,12 @@ def _promote_vol(ratio, p90, ratio5, p90_5, full_mult=None, amt_yi=None):
     只看「比值」不看绝对占比：各标的自身基线差异极大（金融ETF 中位 8.7%、
     上证50 中位 16.3%），用绝对数会让高基线标的永远报、低基线永远不报。
 
-    但比值之外还要「分量」证明，二选一：
+    但比值之外还要「分量」证明，满足其一即可：
       - 当天全天量 >= 自身中位 * PROMOTE_VOL_FULL_MULT，说明这不是孤立的
         尾盘脉冲，而是当天整体就在放量（510330 在 2026-11-24 即 8.28 倍，
         当天成交 25.5 亿元，远不到 80 亿的绝对门槛，但它显然该报）；
-      - 或者当天申赎金额 >= PROMOTE_VOL_YI，说明背后有真实的资金搬运。
+      - 或者当天二级市场成交额 / 当日申赎金额 >= PROMOTE_VOL_YI，
+        说明背后有真实的资金体量。
     缺了这层，510230 那种「末5分钟 1.52×P90、全天只成交 0.1 亿元」的标的
     会反复占用推送名额——占比是相对量，金额才代表这件事的分量。
 
@@ -651,6 +696,7 @@ def _promote_vol(ratio, p90, ratio5, p90_5, full_mult=None, amt_yi=None):
     if sig < MEMBER_VOL_SIG:
         return False, None, sig
     heavy = ((full_mult or 0.0) >= PROMOTE_VOL_FULL_MULT
+             or (turnover_yi or 0.0) >= PROMOTE_VOL_YI
              or (amt_yi or 0.0) >= PROMOTE_VOL_YI)
     if not heavy:
         return False, label, sig
@@ -671,12 +717,13 @@ def analyze(etf, today):
     if today not in days:
         return None, "no_data_today"
     today_bars = sorted(days[today], key=lambda x: x["dt"])
-    if len(today_bars) < 5:
+    if len(today_bars) < 5 or today_bars[-1]["dt"][11:16] != "15:00":
         return None, "incomplete_today"
 
     total = sum(b["volume"] for b in today_bars)
     if total <= 0:
         return None, "zero_volume"
+    turnover_yi = sum(b.get("amount") or 0.0 for b in today_bars) / 1e8
     tail = today_bars[-1]["volume"]
     ratio = tail / total * 100
     median, p90, p90_5, calib_days = rolling_calib(days, today,
@@ -719,8 +766,7 @@ def analyze(etf, today):
         if b["dt"][11:16] == "14:30" and b["close"]:
             tail_chg = (close - b["close"]) / b["close"] * 100
 
-    price, live_shares, premium = fetch_share(secid, code)
-    book = fetch_book(secid)
+    price, live_shares, premium, book = fetch_share(secid, code, return_book=True)
 
     # 份额改用东财官方日度历史：行情 f84 收盘后不立即刷新，用它当「当日份额」
     # 会跟滞后数日的旧快照相减，凭空造出巨额申赎（2026-12-09 的假 147 亿即如此）。
@@ -804,6 +850,7 @@ def analyze(etf, today):
         "med_total": med_total,
         "vol_total": total,
         "vol_tail30": tail,
+        "turnover_yi": turnover_yi,
         "vol_total5": total5,
         "vol_tail5": last5,
         "day_chg": day_chg,
@@ -868,9 +915,8 @@ def apply_flow_trigger(rows, prev_map):
         vol_ok, vol_label, vol_sig = _promote_vol(
             r.get("ratio"), r.get("p90"), r.get("ratio5"), r.get("p90_5"),
             full_mult=r.get("full_mult"),
-            # 量能提级的「金额分量」必须是当日金额：滞后金额是拿今天的收盘价
-            # 乘昨天的份额差，只能算个近似，不足以当「有真实资金搬运」的凭证。
-            amt_yi=r.get("flow_amt_yi") if is_today else None)
+            amt_yi=r.get("flow_amt_yi") if is_today else None,
+            turnover_yi=r.get("turnover_yi"))
         r["promote_flow"] = flow_ok
         r["promote_sig"] = sig
         r["promote_vol"] = vol_ok
@@ -1623,14 +1669,19 @@ def append_log(rows, prev_map):
     for r in rows:
         shares_yi = "" if not r.get("shares") else "%.2f" % (r["shares"] / 1e8)
         chg_yi = pct = ""
-        prev = prev_map.get(r["code"])
-        if prev and r.get("shares"):
-            try:
-                d = (r["shares"] - float(prev["shares"])) / 1e8
-                chg_yi = "%.2f" % d
-                pct = "%.2f" % (d / (float(prev["shares"]) / 1e8) * 100)
-            except Exception:
-                pass
+        if r.get("flow_pct") is not None:
+            pct = "%.2f" % r["flow_pct"]
+            if r.get("flow_delta_yi") is not None:
+                chg_yi = "%.2f" % r["flow_delta_yi"]
+        else:
+            prev = prev_map.get(r["code"])
+            if prev and r.get("shares"):
+                try:
+                    d = (r["shares"] - float(prev["shares"])) / 1e8
+                    chg_yi = "%.2f" % d
+                    pct = "%.2f" % (d / (float(prev["shares"]) / 1e8) * 100)
+                except Exception:
+                    pass
         fresh[(r["date"], r["code"])] = {
             "date": r["date"], "code": r["code"], "name": r["name"],
             "tail_ratio": "%.2f" % r["ratio"],
@@ -1988,19 +2039,25 @@ def build_group_rows(rows, prev_map):
             price = sum((r.get("shares") or 0) * (r.get("price") or 0)
                         for r in members) / shares_sum
 
-        prev_shares = 0.0
+        # 仅对「当日有份额且昨日快照也存在」的成员做交集对齐，
+        # 避免组内新增标的或单只缺失时把整只份额算成「单日增量」
+        aligned_cur = 0.0
+        aligned_prev = 0.0
         prev_date = None
-        for c in g["codes"]:
-            p = prev_map.get(c)
-            if not p:
+        for m in members:
+            p = prev_map.get(m["code"])
+            if not p or not m.get("shares"):
                 continue
             try:
-                prev_shares += float(p["shares"])
+                aligned_prev += float(p["shares"])
+                aligned_cur += m["shares"]
                 prev_date = p["date"]
             except Exception:
                 continue
-        prev_group = ({"shares": prev_shares, "date": prev_date}
-                      if prev_shares else None)
+        prev_group = (
+            {"shares": shares_sum - (aligned_cur - aligned_prev), "date": prev_date}
+            if aligned_prev > 0 and shares_sum > 0 else None
+        )
 
         member_triggers = []
         for m in members:
@@ -2137,7 +2194,7 @@ def build_group_rows(rows, prev_map):
         row["flow_p90"] = g.get("flow_p90")
         # 此前这里写的是 len(gr)，即**量能**标定天数被赋给了**申赎**标定天数，
         # 排查时会误以为申赎标定跑了 187 天（实际取的是 GROUPS 里的常量）。
-        row["flow_calib_days"] = g.get("flow_calib_days")
+        row["flow_calib_days"] = g.get("flow_calib_days", 180)
         row["flow_members"] = g_flow_members
         row["flow_is_today"] = g_flow_members > 0
         if g_prev_total > 0 and g_cur_total > 0:
@@ -2247,7 +2304,7 @@ def wait_for_cloud(today, wait_sec=None, poll_sec=15):
             if remote.get("pushed"):
                 return "pushed", remote
             status = remote.get("status") or ""
-            if status in silent:
+            if status in silent or (status == "partial" and remote.get("processed")):
                 return "ok", remote
             if status in ("fetch_failed", "push_failed"):
                 return "failed", remote
@@ -2262,7 +2319,8 @@ def wait_for_cloud(today, wait_sec=None, poll_sec=15):
     if last.get("date") == today:
         if last.get("pushed"):
             return "pushed", last
-        if last.get("status") in silent:
+        if last.get("status") in silent or (
+                last.get("status") == "partial" and last.get("processed")):
             return "ok", last
         if last.get("status") in ("fetch_failed", "push_failed"):
             return "failed", last

@@ -22,6 +22,7 @@ CASES = [
     ("pushfail", {"date": "2026-12-10", "status": "push_failed", "pushed": False}, "failed"),
     ("nolater",  {"date": "2026-12-09", "status": "ok", "pushed": False}, "missing"),
     ("partial",  {"date": "2026-12-10", "status": "partial", "pushed": False}, "missing"),
+    ("partial_done", {"date": "2026-12-10", "status": "partial", "pushed": False, "processed": True}, "ok"),
 ]
 
 TODAY = "2026-12-10"

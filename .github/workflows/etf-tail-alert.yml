@@ -87,8 +87,11 @@ jobs:
             echo "no state change"
           else
             git commit -m "chore: update ETF alert state $(date -u +%F)"
-            git pull --rebase origin main
-            git push
+            for i in 1 2 3; do
+              git pull --rebase origin main && git push && break
+              echo "push retry $i failed, waiting..."
+              sleep 3
+            done
           fi
 
       - name: Upload run artifacts
