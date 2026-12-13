@@ -1328,9 +1328,9 @@ def head_text(row, md=True):
         return base
     bold = "**%s**" % base
     pct = row.get("flow_pct")
-    if pct is not None and abs(pct) >= FLOW_ALERT_PCT:
-        return (RED if pct > 0 else GREEN) % bold
-    return bold
+    if pct is not None and pct <= -FLOW_ALERT_PCT:
+        return GREEN % bold
+    return RED % bold
 
 
 def verdict_text(row, md=True):
@@ -1567,8 +1567,10 @@ def build_md_line(row, prev, conclusion):
         title = "%s %s" % (row["code"], row["name"])
     title_md = "**%s**" % title
     pct = row.get("flow_pct")
-    if pct is not None and abs(pct) >= FLOW_ALERT_PCT:
-        title_md = (RED if pct > 0 else GREEN) % title_md
+    if pct is not None and pct <= -FLOW_ALERT_PCT:
+        title_md = GREEN % title_md
+    else:
+        title_md = RED % title_md
 
     action, _, conf = (conclusion or "").partition("｜信号强度：")
     conf = (conf or "").strip()
