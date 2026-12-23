@@ -1,11 +1,11 @@
 {
-  "date": "2026-12-22",
+  "date": "2026-12-23",
   "status": "ok",
-  "alerts": 3,
+  "alerts": 1,
   "pushed": true,
   "processed": true,
   "rows": 17,
   "missing": [],
   "mode": "cloud",
-  "ts": "2026-12-22T15:11:24.017269+08:00"
+  "ts": "2026-12-23T15:11:16.083082+08:00"
 }
