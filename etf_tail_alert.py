@@ -115,6 +115,8 @@ ETFS = [
     ("159845", "0.159845", "中证1000ETF华夏", 10.86, 19.18, 2.05, 5.75, 19.49),
     ("588000", "1.588000", "科创50ETF华夏", 11.27, 18.40, 3.31, 1.19, 3.90),
     ("588080", "1.588080", "科创50ETF易方达", 10.36, 18.11, 2.48, 0.83, 2.30),
+    # 广发 588060：2026-12-25 成交 89.85 亿、换手 100.02%，补齐科创50第二梯队盲区。
+    ("588060", "1.588060", "科创50ETF广发", 10.46, 18.85, 2.59, 0.90, 2.80),
     # 创业板两只：易方达 159915(1395 亿) + 广发 159952(238 亿)。
     # 广发这只日成交 11 亿量级，不是凑数的陪衬，创业板整体异动时它同步放量。
     ("159915", "0.159915", "创业板ETF易方达", 10.66, 16.94, 5.39, 1.42, 4.58),
@@ -141,8 +143,8 @@ GROUPS = [
     {"name": "中证1000", "codes": ["512100", "159845"],
      "median": 13.93, "p90": 23.54, "p90_5": 3.75,
      "flow_median": 3.75, "flow_p90": 15.87},
-    {"name": "科创50", "codes": ["588000", "588080"],
-     "median": 11.21, "p90": 18.91, "p90_5": 3.09,
+    {"name": "科创50", "codes": ["588000", "588080", "588060"],
+     "median": 11.21, "p90": 18.91, "p90_5": 2.94,
      "flow_median": 1.13, "flow_p90": 3.36},
     {"name": "创业板", "codes": ["159915", "159952"],
      "median": 10.89, "p90": 16.74, "p90_5": 5.15,
@@ -603,6 +605,7 @@ BASE_SHARES = {
     "159845": 2276399657,
     "588000": 58237416333,
     "588080": 29068331008,
+    "588060": 8455140000,
     "159915": 20615169245,
     "159952": 6058284929,
     "512880": 56632291482,
@@ -726,6 +729,12 @@ def analyze(etf, today):
     turnover_yi = sum(b.get("amount") or 0.0 for b in today_bars) / 1e8
     tail = today_bars[-1]["volume"]
     ratio = tail / total * 100
+    pretail = 0.0
+    for b in today_bars:
+        if b["dt"][11:16] == "14:30":
+            pretail = b["volume"]
+    pretail_ratio = pretail / total * 100
+    tail60_ratio = (pretail + tail) / total * 100
     median, p90, p90_5, calib_days = rolling_calib(days, today,
                                                    (median, p90, p90_5))
     # 中位成交量必须和 rolling_calib 用同一个窗口（近 ROLL_DAYS 个交易日）。
@@ -850,6 +859,9 @@ def analyze(etf, today):
         "med_total": med_total,
         "vol_total": total,
         "vol_tail30": tail,
+        "vol_pretail": pretail,
+        "pretail_ratio": pretail_ratio,
+        "tail60_ratio": tail60_ratio,
         "turnover_yi": turnover_yi,
         "vol_total5": total5,
         "vol_tail5": last5,
@@ -1499,6 +1511,10 @@ def context_text(row, md=True):
     gf = group_flow_note(row)
     if gf:
         bits.append(gf)
+    if row.get("pretail_ratio") is not None and row["pretail_ratio"] >= 25.0:
+        t60 = row.get("tail60_ratio") or (row["pretail_ratio"] + (row.get("ratio") or 0.0))
+        bits.append("提前放量：14:00-14:30 占 %.1f%%（尾盘1h合计 %.1f%%）"
+                    % (row["pretail_ratio"], t60))
     if not bits:
         return ""
     return "\n".join(bits)
@@ -2150,6 +2166,9 @@ def build_group_rows(rows, prev_map):
             "med_total": g_med_total,
             "vol_total": total,
             "vol_tail30": tail,
+            "vol_pretail": sum(r.get("vol_pretail") or 0.0 for r in members),
+            "pretail_ratio": (sum(r.get("vol_pretail") or 0.0 for r in members) / total * 100) if total > 0 else None,
+            "tail60_ratio": ((sum(r.get("vol_pretail") or 0.0 for r in members) + tail) / total * 100) if total > 0 else None,
             "vol_total5": total5,
             "vol_tail5": tail5,
             "day_chg": wavg("day_chg", "vol_total"),
